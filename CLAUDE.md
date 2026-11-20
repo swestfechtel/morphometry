@@ -78,7 +78,11 @@ item 4 is partly fixed, the rest is open work:
    holding most of it (`geometry.remove_other_halfs_bones`) — a 2-D largest-component rule was tried
    and withdrawn, since on crossed legs the bigger piece is the other leg's. **Do not pool** NMDID CT
    femoral torsion, CE or tibial torsion rows across these changes (#9 alone touches 5 of 16 random
-   legs); a new NMDID run is needed. The CT golden `tibial_torsion_ct_left` is a two-leg mixture
+   legs), nor tibia length (#9 shortens 155 legs that had the other leg's tibia, median −26 mm).
+   **Re-run at `69272ce` (2026-11-20, `results/nmdid_69272ce/`):** untouched measurements
+   bit-identical; femoral torsion net −23 values (55 lost, 32 rescued, neither shown right);
+   tibial-torsion L/R correlation 0.06 → 0.17 — still not validation. The sbatch needs
+   `--mem-per-cpu=6G` on `c23ms` (a worker peaks at ~5 GB; the partition default OOM-kills it). The CT golden `tibial_torsion_ct_left` is a two-leg mixture
    (fixture legs cross at the ankle); `tibial_torsion_ct_left_own_bones` (48.03) is its own-leg value.
    **#7 shipped (2026-11-18):** `split_ct_image`'s knee crop ends at `max(fibula top, tibia top +
    C.CT_KNEE_CROP_BELOW_TIBIA_TOP_MM)` (15 mm, chosen on 40 user-annotated held-out legs, set A;

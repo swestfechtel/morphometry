@@ -97,8 +97,55 @@ with its LT under 40 mm. They need a sample drawn from failing legs of the next 
 
 **Still open:** group B — #4 the 40 mm lower bound, #6 a fixed-mm hip crop (and with it the rest of
 #3), #13/#14 `clean_leg`; and group C — #5, the femur-aligned frame for the Murphy search.
-The group-A fixes need a new NMDID run (not launched) and **do not pool** NMDID CT femoral torsion
-or CE rows across them, nor tibial torsion rows across the #9 fix.
+**Do not pool** NMDID CT femoral torsion or CE rows across the group-A fixes, nor tibial torsion,
+tibia length, MAD or HKA rows across #9 / #7.
+
+**The re-run at `69272ce` (2026-11-20; `results/nmdid_69272ce/`, code = `8b6b4be` + two sbatch-only
+commits).** It carries group A, #9 and #7. A first attempt (`40e3092`, partition moved to `c23ms`
+and `--mem=80G` dropped) wrote no rows: the c23ms default (~2.5 GB/core, 40 GB per 16-worker task)
+is below what a worker needs (one case measured at 5.0 GB peak RSS, 61 s, locally), so workers were
+OOM-killed and every task hit its 4 h limit. The run at `69272ce` requests 6 GB per CPU. Paired
+against `nmdid_d0f233f`, same 2948 rows (1474 cases × 2 legs):
+
+| measurement | values old → new | NaN → value | value → NaN | moved | moved > 5 | median \|move\| |
+|---|---|---|---|---|---|---|
+| femoral torsion | 2515 → 2492 | 32 | 55 | 822 | 25 | 1.23° |
+| tibial torsion | 2691 → 2711 | 22 | 2 | 863 | 415 | 4.41° |
+| tibia length | 2876 → 2876 | 0 | 0 | 155 | 138 | 25.8 mm |
+| MAD | 2707 → 2718 | 11 | 0 | 910 | 162 | 1.70 mm |
+| HKA | 2707 → 2718 | 11 | 0 | 910 | 76 | 0.51° |
+| CE | 2850 → 2838 | 0 | 12 | 0 | 0 | — |
+| CCD, CCD projected, femur length, femoral offset, acetabular version | identical | | | 0 | | |
+
+- **Untouched measurements are bit-identical**, as the fixes predict (none of them reads those paths).
+- **CE:** the 12 lost values are exactly the 12 legs that carried `center_edge_not_above_head` at
+  `d0f233f` (#11; the flag now cannot fire). CE sd 11.2° → 9.1°, median unchanged.
+- **Tibia length moves on 155 legs, all of which carried `tibia:at_split` at `d0f233f`** (of 595
+  such legs; 150 get shorter, median −25.8 mm, extreme 683 → 348 mm): this is #9 removing the other
+  leg's tibia, which had stretched the length. Implausible lengths (< 250 or > 500 mm) 125 → 119.
+  #9's blast-radius note above anticipated this ("the tibia length can"); it is now measured.
+- **Tibial torsion / condylar QC:** `tibial_condylar_line_short` 305 → 178,
+  `tibial_condylar_landmark_failed` 38 → 6, `tibia:at_split` 595 → 357. Within-case agreement
+  improves but stays poor: median |L − R| 7.25° → 6.20°, L/R correlation 0.06 → 0.17 (n ≈ 1300
+  cases). The sd barely moves (24.8° → 24.5°), so **still do not quote NMDID tibial torsion as
+  validation**. HKA median |L − R| 3.01° → 2.73°, MAD 11.7 → 10.7 mm.
+- **Femoral torsion (#1/#2): net −23 values.** Of the 55 lost, 25 now fail `base_at_head_level`,
+  23 `trochanter_implausible`, 5 `shaft_not_found`, 2 `trochanter_no_components`; their old values
+  were spread wide (sd 31.5°, −73° to 83°; 32 of 55 inside −10…45°, against 89% of the cohort). Of
+  the **32 rescued** (the navigator's #1 risk above), 22 fall inside −10…45° (69%), 3 above 45°,
+  2 below −45°, and 14 still carry a Murphy flag. Neither group is shown right or wrong without
+  annotation. 25 kept values move by > 5°, among them four fold-seam jumps near ±90°
+  (154351 L 75.7 → −62.7, 169793 R −78.5 → 37.9) and three large corrections
+  (162068 L 46.1 → 0.3, 191707 R −58.3 → −11.6, 174045 R −42.3 → −4.4). Median |L − R|
+  10.5° → 9.9°. `murphy_landmark_failed` 337 → 370 legs; at `69272ce` the reasons are
+  `trochanter_implausible` 172, `base_at_head_level` 96, `trochanter_no_components` 68,
+  `shaft_not_found` 24. 456 legs have no femoral torsion.
+- **The failing pool for #4/#6 now exists:** the 360 legs with a `murphy_landmark_failed` reason at
+  `69272ce` are the population to draw the held-out choose/quote sample from (excluding the reviewed
+  cases and annotation sets A/B).
+
+Numbers from a scratchpad comparison of the two runs' shards (not a committed script); the shards
+themselves are the reproducible record.
 
 After the NMDID re-run at `6cec5b1` (`results/nmdid_6cec5b1/`, superseded by `nmdid_d0f233f`, same
 values), four subagents reviewed 84 outlier cases visually and re-ran their landmarks exactly as

@@ -8,8 +8,11 @@
 # re-running resumes from the rows it already flushed.
 #
 # Sizing: a worker holds the float64 volume and several working copies and peaks at
-# about 4 GB, so memory -- not cores -- caps the workers per node; keep --mem at
-# roughly 5 GB per --cpus-per-task. One case costs ~4 CPU-minutes, so the 1474-case
+# about 5 GB (measured 5.0 GB on case-112367 at 8b6b4be; it was ~4 GB before the #9
+# whole-volume component labelling), so memory -- not cores -- caps the workers per node.
+# Keep --mem-per-cpu at 6G: c23ms's default (~2.5 GB/core) OOM-kills workers, and a task
+# whose workers are killed stalls until its time limit with no rows written (the failed
+# 40e3092 run). One case costs ~4 CPU-minutes, so the 1474-case
 # cohort is ~100 CPU-hours: 16 tasks x 16 workers finish it in well under an hour.
 #
 #   sbatch scripts/process_nmdid.sbatch
