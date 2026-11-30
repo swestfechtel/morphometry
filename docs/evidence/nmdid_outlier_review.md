@@ -258,16 +258,19 @@ cases, femur ~100–150k voxels each — the "second femur" was the other statio
 Full-cohort survey (bone-mask registration of the two series, 1475 cases; scripts, table, contact
 sheets in `workspace_simon/nmdid/seam_survey/`, local copy `results/stitching/`): 1362 cases match
 within 3 mm of the header placement (median Dice 0.81). Of 80 with a shift > 10 mm, visual review
-gave **41 clean re-stitches**, 18 contorted bodies that the user then reviewed (9 stitched right —
+gave **41 clean re-stitches** (later 40: see 102902 below), 18 contorted bodies that the user then reviewed (9 stitched right —
 several with fractured, mangled or flexed legs that need their own verdict — and 9 failed), 6 with no
 credible match, 14 small shifts that are matcher noise (header right), 1 broken
 image (186684). 35 of the 41 were flagged `redundant` by the build and so `review` in
-`cohort_status.csv` — **which `process_nmdid.py` keeps** — and 6 (138124, 131874, 102902, 171975,
-168286, 187122) were flagged nothing and built as `usable`.
+`cohort_status.csv` — **which `process_nmdid.py` keeps** — and 5 (138124, 131874, 171975, 168286,
+187122) were flagged nothing and built as `usable`. Correction (same day): a sixth, 102902, was first
+listed here — its survey shift came from a second 80-slice reconstruction in the series folder that the
+build never reads; its built volume was right. The 49 cases with a reviewed shift were rebuilt into
+`workspace_simon/nmdid/nifti_restitched/` and await re-segmentation.
 
 **Do not pool, and do not quote, NMDID rows of these cases from any run up to and including
 `69272ce`:** every measurement on them was taken on a volume with a second pair of legs on the torso.
 Until they are rebuilt (the build now has a seam-registration step; reviewed decisions in
 `workspace_simon/nmdid/seam_overrides.csv`) and re-segmented, exclude every case the build flagged
-`redundant`, plus the six above, from NMDID figures. Dice does not separate right from wrong
+`redundant`, plus the five above, from NMDID figures. Dice does not separate right from wrong
 matches, so no measured shift is used without a visual check.

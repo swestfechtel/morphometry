@@ -93,9 +93,9 @@ item 4 is partly fixed, the rest is open work:
    (set B is spent) — #13/#14 `clean_leg`, and #5, a femur-aligned frame for the Murphy search.
    **Input defect (2026-11-30):** in ~4% of NMDID cases the build stitched the legs hundreds of mm
    too high (the two series never share a frame of reference); 35 of them sit in the `review`
-   verdict `process_nmdid.py` keeps, 6 in `usable`. **Do not quote NMDID rows of the misplaced cases
-   from any run up to `69272ce`**; the build now has a seam-registration step and the cases await a
-   rebuild + re-segmentation (lists and survey in the evidence file, section "Input defect").
+   verdict `process_nmdid.py` keeps, 5 in `usable`. **Do not quote NMDID rows of the misplaced cases
+   from any run up to `69272ce`**; the build now has a seam-registration step; 49 cases are rebuilt
+   (`nifti_restitched/`) and await re-segmentation (lists and survey in the evidence file, section "Input defect").
    Annotation and results: [`nmdid_annotation/results.md`](docs/evidence/nmdid_annotation/results.md). Evidence:
    [`nmdid_outlier_review.md`](docs/evidence/nmdid_outlier_review.md).
 
