@@ -1,0 +1,148 @@
+/* NaKo landmark viewer. Dark, quiet chrome so the 3-D overlays carry the colour. */
+:root {
+  --bg: #15171a;
+  --panel: #1d2024;
+  --line: #30343a;
+  --text: #e4e2dd;
+  --muted: #9a9890;
+  --accent: #f0b35a;
+  --error: #ff7b72;
+  --view: #0f1113;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+button, select, input { font: inherit; color: inherit; }
+button, select {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 3px 9px;
+  cursor: pointer;
+}
+button:hover, select:hover { border-color: var(--muted); }
+button:disabled { opacity: 0.5; cursor: progress; }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
+
+.muted { color: var(--muted); }
+.error { color: var(--error); min-height: 1.4em; margin: 0; }
+
+/* Password screen */
+#lock { min-height: 100%; display: grid; place-items: center; padding: 16px; }
+#unlock-form {
+  width: min(420px, 100%);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 24px;
+  display: grid;
+  gap: 10px;
+}
+#unlock-form h1 { font-size: 19px; margin: 0; font-weight: 600; }
+#unlock-form p { margin: 0; }
+#password {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 7px 9px;
+}
+#unlock-button { background: var(--accent); color: #1a1408; border: 0; padding: 7px; font-weight: 600; }
+
+/* Main layout */
+#app {
+  height: 100%;
+  display: grid;
+  grid-template-columns: 290px 1fr;
+  grid-template-rows: auto 1fr auto;
+  grid-template-areas: "top top" "side view" "expl expl";
+}
+#topbar {
+  grid-area: top;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 22px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+#topbar .field { display: inline-flex; align-items: center; gap: 6px; }
+#topbar label { display: inline-flex; align-items: center; gap: 3px; }
+#status { margin-left: auto; }
+
+#sidebar {
+  grid-area: side;
+  overflow-y: auto;
+  padding: 10px 14px;
+  border-right: 1px solid var(--line);
+}
+#sidebar h2 {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  margin: 14px 0 6px;
+  font-weight: 600;
+}
+.param-row { padding: 7px 0; border-bottom: 1px solid var(--line); }
+.param-row label { display: flex; align-items: center; gap: 7px; font-weight: 600; cursor: pointer; }
+.swatch { width: 10px; height: 10px; border-radius: 2px; flex: none; }
+.param-values {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0 8px;
+  margin: 2px 0 0 27px;
+  font-variant-numeric: tabular-nums;
+}
+.param-values .side { color: var(--muted); }
+.param-values .failed { color: var(--muted); }
+#bones label { display: flex; align-items: center; gap: 7px; padding: 2px 0; }
+#bones .slider input { flex: 1; }
+
+#view { grid-area: view; position: relative; overflow: hidden; background: var(--view); min-height: 240px; }
+#view canvas { display: block; }
+#presets { position: absolute; right: 10px; bottom: 10px; display: flex; flex-wrap: wrap; gap: 5px; justify-content: flex-end; }
+#presets button { background: rgba(29, 32, 36, 0.85); }
+#tooltip {
+  position: absolute;
+  pointer-events: none;
+  background: rgba(10, 11, 12, 0.92);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 3px 7px;
+  font-size: 13px;
+  white-space: nowrap;
+  z-index: 2;
+}
+
+#explanation {
+  grid-area: expl;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  padding: 8px 16px;
+  max-height: 32vh;
+  overflow-y: auto;
+}
+#explanation p { margin: 4px 0; max-width: 110ch; }
+#explanation b { color: var(--accent); }
+
+@media (max-width: 760px) {
+  #app {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto auto minmax(320px, 1fr) auto;
+    grid-template-areas: "top" "side" "view" "expl";
+    height: auto;
+    min-height: 100%;
+  }
+  #sidebar { border-right: 0; border-bottom: 1px solid var(--line); max-height: none; }
+  #status { margin-left: 0; }
+}

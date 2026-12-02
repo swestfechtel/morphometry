@@ -121,6 +121,11 @@ values are not interchangeable.
 See `CLAUDE.md` for the full architecture and conventions, and
 `docs/reader_measurement_guide.md` for anatomic descriptions of each measurement.
 
+## NaKo landmark viewer
+
+A static, password-protected viewer of the NaKo sample hips with the landmarks each hip measurement
+uses, exported by `scripts/export_nako_viewer.py`. See [`viewer/README.md`](viewer/README.md).
+
 ## Tests
 
 ```bash

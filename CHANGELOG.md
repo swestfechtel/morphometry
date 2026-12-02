@@ -3,6 +3,10 @@
 One shared semantic version (`VERSION`) covers all four images. Entries are prefixed
 `nnunet:`, `torsion:`, `api:` or `frontend:`.
 
+## [1.1.0] - 2026-12-02
+
+- torsion: hip landmark getters (`get_ccd_landmarks`, `get_femoral_offset_projected_landmarks`, `get_anteversion_head_line_landmarks`, `get_acetabular_anteversion_landmarks`, `get_center_edge_landmarks`, returning `HipLandmarks`) expose the points behind CCD, femoral torsion against the head line, acetabular version, CE and projected offset; the `calculate_*` functions delegate to them. Every measured value is unchanged (MRI and CT goldens pass un-recaptured), so a rebuilt image computes the same numbers as 1.0.0.
+
 ## [1.0.0] - 2026-11-25
 
 - nnunet: ResEncUNetXL 5-fold ensemble for hip/knee/ankle segmentation (datasets 004, 006, 007), same checkpoints and the exact package set of the pre-versioning image `sha256:70229af9…` (now pinned in `api/docker/nnunet_torsion/requirements.txt`); rebuilt slim (79.5 GB → 25.6 GB) by dropping the duplicate checkpoint layer, the unused `checkpoint_best.pth` files and the pip cache. Checked on stored examination 0003590329 (all three regions): old vs slim masks differ by 0–2 voxels per region (of ~16 M), within the pre-versioning image's own run-to-run variation (1–2 voxels; nnUNet on GPU is not bit-deterministic); all 24 model files byte-identical to `checkpoints.sha256`.
