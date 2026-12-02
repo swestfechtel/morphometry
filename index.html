@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NaKo Landmark Viewer</title>
+  <!-- No favicon request (it would 404 on a plain static host). -->
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="lock">
+    <form id="unlock-form" autocomplete="off">
+      <h1>NaKo hip landmark viewer</h1>
+      <p class="muted">How the model measures CCD, femoral torsion, acetabular anteversion, the
+        centre-edge angle and femoral offset. The case data are encrypted; enter the password you were
+        given.</p>
+      <label for="password">Password</label>
+      <input id="password" type="password" autocomplete="off" required>
+      <button id="unlock-button" type="submit">Unlock</button>
+      <p id="password-error" class="error" role="alert"></p>
+    </form>
+  </main>
+
+  <div id="app" hidden>
+    <header id="topbar">
+      <span class="field">Case
+        <select id="case-select" aria-label="Case"></select>
+        <button id="prev-case" type="button" title="Previous case" aria-label="Previous case">&#9664;</button>
+        <button id="next-case" type="button" title="Next case" aria-label="Next case">&#9654;</button>
+      </span>
+      <span class="field" role="radiogroup" aria-label="Side">Side
+        <label><input type="radio" name="side" value="both" checked> both</label>
+        <label><input type="radio" name="side" value="patient_right"> patient R</label>
+        <label><input type="radio" name="side" value="patient_left"> patient L</label>
+      </span>
+      <span id="status" class="muted" role="status"></span>
+    </header>
+
+    <aside id="sidebar">
+      <section id="parameters" aria-label="Parameters"></section>
+      <section id="bones" aria-label="Bones">
+        <h2>Bones</h2>
+        <label><input id="bone-femur" type="checkbox" checked> femur</label>
+        <label><input id="bone-acetabulum" type="checkbox" checked> acetabulum</label>
+        <label><input id="bone-cartilage" type="checkbox"> cartilage</label>
+        <label class="slider">opacity <input id="opacity" type="range" min="0.05" max="1" step="0.05" value="0.35"></label>
+      </section>
+    </aside>
+
+    <section id="view" aria-label="3-D view">
+      <div id="tooltip" hidden></div>
+      <div id="presets">
+        <button id="view-anterior" type="button">anterior</button>
+        <button id="view-superior" type="button">superior</button>
+        <button id="view-lateral-r" type="button">lateral R</button>
+        <button id="view-lateral-l" type="button">lateral L</button>
+        <button id="view-reset" type="button">reset</button>
+      </div>
+    </section>
+
+    <footer id="explanation" aria-live="polite"></footer>
+  </div>
+
+  <!-- Order matters: viewer.js defines window.NAKO_VIEWER before the data scripts call it. -->
+  <script src="vendor/three.min.js"></script>
+  <script src="vendor/OrbitControls.js"></script>
+  <script src="core.js"></script>
+  <script src="viewer.js"></script>
+  <script src="data/index.js"></script>
+</body>
+</html>
