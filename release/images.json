@@ -14,5 +14,13 @@
     "frontend": "swestfechtel/morphometry_frontend@sha256:8ee5864e56e3a70776516c9e02578121f67abdc494c209f6560fac6d37d37bf0",
     "git_commit": "7158de6c120c529d31b09f7fda4ccdc7e291abec",
     "date": "2026-12-02"
+  },
+  "1.2.0": {
+    "nnunet": "swestfechtel/nnunet_torsion@sha256:7249eef0da21d15460fd0aead12b4df2134ee375afe099961119696e6751f010",
+    "torsion": "swestfechtel/torsion@sha256:ff34cd77c3ca0143e23fdabcaf3051f99fb109098557705e5699634c68ee41b4",
+    "api": "swestfechtel/morphometry_api@sha256:ffda8d5b3fc8eef321b650d15d9598aa856fe81b959e5e638c7ca4d33b3d07a5",
+    "frontend": "swestfechtel/morphometry_frontend@sha256:8ee5864e56e3a70776516c9e02578121f67abdc494c209f6560fac6d37d37bf0",
+    "git_commit": "e0cf8cf2e5536dfd8b695e114672208da529a66d",
+    "date": "2026-12-07"
   }
 }
