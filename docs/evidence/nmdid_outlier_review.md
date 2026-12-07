@@ -274,3 +274,33 @@ Until they are rebuilt (the build now has a seam-registration step; reviewed dec
 `workspace_simon/nmdid/seam_overrides.csv`) and re-segmented, exclude every case the build flagged
 `redundant`, plus the five above, from NMDID figures. Dice does not separate right from wrong
 matches, so no measured shift is used without a visual check.
+
+**Re-segmented and re-measured (2026-12-07).** The 49 rebuilt volumes were segmented with the cohort
+run's model and settings (Dataset045_LegCT, ResEnc-L, folds 0–4, `checkpoint_best`; cluster job
+6217488, `~/Batchscripts/predict_nmdid_restitched.sh` → `workspace_simon/nmdid/segmentations_restitched/`;
+`segmentations/` untouched) and measured with **the `69272ce` code** in a detached worktree (job
+6319400, `~/Batchscripts/nmdid_morph_restitched.sh` → `results/nmdid_69272ce_restitched/`), so the
+new rows are drop-in replacements for the stale ones. The cluster checkout itself was already on
+`main`, which lacks the group-A / #9 / #7 fixes, and was deliberately not used.
+
+- **Segmentation check** (femur top within the hip's z-range, tibia top 0–150 mm into the femur, on the
+  two largest 3-D components; the same check passes on 12 random usable reference cases): 46 of 49
+  pass. **144968** — not in the user's review list — is a segmentation failure: both femoral shafts
+  are largely labelled tibia (stitch itself correct). **128873** (extreme pose; one femur largely
+  tibia) and **186189** fail, consistent with the user's flexed/mangled notes. Arms labelled as
+  femur/tibia above the hip occur in 28 of 49 (4 of 12 in the reference sample — model behaviour,
+  defect #13, more frequent in these bodies).
+- **Recovered measurements** (98 legs, stale → rebuilt): femoral torsion 13 → 70 valid, tibial
+  torsion / MAD / HKA 33 → 86, CE 54 → 95, acetabular version 42 → 78, tibia length 69 → 97. On the
+  82 legs without a review note the medians sit with the rest of the cohort (femoral torsion 21.7°
+  vs 22.4°, CCD 143.1° vs 143.5°, femur length 458 vs 446 mm, CE 31.3° vs 28.9°) but every spread
+  is wider and femoral torsion succeeds less often (75.6% vs 87.9%): these are the contorted bodies
+  the build had flagged `redundant`. Do not read the rebuilt subgroup as a validation of anything.
+- **Corrected table:** `results/nmdid_69272ce/morphometry_seam_corrected.csv` (gitignored; the
+  original shards are untouched) = the `69272ce` rows minus the 49 rebuilt and 16 excluded cases,
+  plus the 49 rebuilt cases' new rows; 1458 cases, 2916 rows. Column `seam` (`header` /
+  `header_reviewed` / `rebuilt`) and `review_note` (the user's anatomy verdicts — 101742 fractured,
+  128873 / 147511 flexed, 174363 / 186189 / 198802 mangled, 199307 fractured — plus 144968's
+  segmentation failure). The 16 `exclude` cases have no row: their legs cannot be placed. Whether
+  the noted cases enter NMDID figures is the user's decision, not yet taken; quote figures from this
+  table only with that filter stated.
