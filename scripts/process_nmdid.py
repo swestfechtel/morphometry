@@ -34,6 +34,7 @@ import os
 import signal
 import sys
 import time
+import traceback
 import warnings
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
@@ -44,6 +45,7 @@ from scipy.ndimage import label as connected_components
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
+import morphometry
 from morphometry.femur import get_murphy_neck_qc_ct
 from morphometry.hip import get_femoral_head_center_ct
 from morphometry.knee import get_condylar_line_qc
@@ -79,7 +81,14 @@ ACETABULUM_RADIUS_FACTOR = 1.4
 FIELDNAMES = ['case', 'side', 'femoral_torsion', 'tibial_torsion', 'ccd', 'ccd_projected',
               'femur_length', 'tibia_length', 'femoral_offset', 'mechanical_axis_deviation',
               'hip_knee_ankle_angle', 'center_edge_angle', 'acetabular_version',
-              'status', 'qc_flags', 'failed', 'seconds']
+              'status', 'qc_flags', 'failed', 'failure_reasons', 'seconds']
+
+# ``failure_reasons`` (added 2026-12-07) says *why* each measurement in ``failed`` failed, so a failure
+# rate can be broken down (the 69272ce run lost femoral torsion on 456 of 2948 legs with no way to tell
+# a lesser-trochanter miss from a condylar-line or head-fit failure). ``;``-joined entries of
+# ``key=Exception@function: message`` (see ``_failure_reason``). It changes no value. Shards with the
+# previous header (no such column) are refused on resume and on merge, never mixed.
+FAILURE_REASON_MAX_MESSAGE = 160  # characters of the exception message kept per entry
 
 # Measurement code raises these on anatomically implausible masks; one bad case
 # must not abort a cohort run, so they are caught per measurement and stored as NaN.
@@ -88,8 +97,43 @@ MEASUREMENT_ERRORS = (RuntimeError, AssertionError, ValueError, IndexError, Type
 
 log = logging.getLogger('process_nmdid')
 
+# the imported library's own directory (whatever the checkout is called), for ``_failure_reason``
+_PACKAGE_DIR = str(Path(morphometry.__file__).resolve().parent) + os.sep
 
-def _measure(results: dict, failures: list, key: str, fn, nan_failures: list = None):
+
+def _failure_reason(exc: BaseException) -> str:
+    """Describe a caught exception for the ``failure_reasons`` column.
+
+    The text is ``Exception@function: message``. ``function`` is the innermost frame of the traceback
+    that lies in the ``morphometry`` package (the innermost frame overall if none does), because many
+    measurement failures are bare ``IndexError`` / ``ValueError`` from numpy whose message alone does
+    not say which landmark search gave up. The message is cut to ``FAILURE_REASON_MAX_MESSAGE``
+    characters, and ``;``, ``=`` and line breaks in it are replaced, so that the entry cannot break the
+    column's ``;``-joined ``key=reason`` structure.
+    :param exc: The caught exception.
+    :return: The one-line description.
+    """
+    frames = traceback.extract_tb(exc.__traceback__)
+    in_package = [f for f in frames if os.path.realpath(f.filename).startswith(_PACKAGE_DIR)]
+    where = (in_package or frames or [None])[-1]
+    function = where.name if where is not None else '?'
+    message = ' '.join(str(exc).split())  # collapse newlines and runs of whitespace
+    message = message.replace(';', ',').replace('=', ':')
+    if len(message) > FAILURE_REASON_MAX_MESSAGE:
+        message = message[:FAILURE_REASON_MAX_MESSAGE - 3] + '...'
+    return f'{type(exc).__name__}@{function}: {message}' if message else f'{type(exc).__name__}@{function}'
+
+
+def _join_reasons(reasons: dict) -> str:
+    """Format the per-key failure reasons of one row for the ``failure_reasons`` column.
+
+    :param reasons: Measurement key -> reason text.
+    :return: ``;``-joined ``key=reason`` entries, sorted by key (empty string when nothing failed).
+    """
+    return ';'.join(f'{key}={reasons[key]}' for key in sorted(reasons))
+
+
+def _measure(results: dict, failures: list, key: str, fn, nan_failures: list = None, reasons: dict = None):
     """Run one measurement, storing NaN and recording the failure if it raises.
 
     :param results: The per-side result dict to write into.
@@ -101,6 +145,9 @@ def _measure(results: dict, failures: list, key: str, fn, nan_failures: list = N
         centre-edge angle, which since 2026-11-16 returns NaN for one side (rather than raising and
         losing both) when that side's edge is not above the head centre; without it the refused side
         would read status ``ok`` with no flag.
+    :param reasons: If given, a dict collecting key -> :func:`_failure_reason` for every key that
+        raised (the ``failure_reasons`` column). A measurement returning several keys gives each the
+        same reason.
     :return: None.
     """
     keys = (key,) if isinstance(key, str) else key
@@ -108,9 +155,12 @@ def _measure(results: dict, failures: list, key: str, fn, nan_failures: list = N
         value = fn()
     except MEASUREMENT_ERRORS as exc:
         log.debug('%s failed: %s: %s', keys[0], type(exc).__name__, exc)
+        reason = _failure_reason(exc)
         for k in keys:
             results[k] = np.nan
             failures.append(k)
+            if reasons is not None:
+                reasons[k] = reason
         return
 
     values = (value,) if len(keys) == 1 else value
@@ -514,16 +564,18 @@ def measure_case(path: Path) -> list:
     # centres, so these are computed once on the whole mask and split per side.
     both = {}
     both_failures = []
+    both_reasons = {}  # key -> reason for both-sides measurements that raised
     refused = []  # both-sides keys returned as NaN for one side only (attributed per side below)
     _measure(both, both_failures, ('center_edge_angle_left', 'center_edge_angle_right'),
              lambda: calculate_center_edge_angle(seg, femur_label=FEMUR_LABEL, acetabulum_label=PELVIS_LABEL,
                                                  ct=True, project=True,
                                                  acetabulum_radius_factor=ACETABULUM_RADIUS_FACTOR),
-             nan_failures=refused)
+             nan_failures=refused, reasons=both_reasons)
     _measure(both, both_failures, ('acetabular_version_left', 'acetabular_version_right'),
              lambda: calculate_acetabular_anteversion(seg, femur_label=FEMUR_LABEL, acetabulum_label=PELVIS_LABEL,
                                                       ct=True,
-                                                      acetabulum_radius_factor=ACETABULUM_RADIUS_FACTOR))
+                                                      acetabulum_radius_factor=ACETABULUM_RADIUS_FACTOR),
+             reasons=both_reasons)
 
     rows = []
     for side in ('left', 'right'):
@@ -531,6 +583,12 @@ def measure_case(path: Path) -> list:
         row = {'case': case, 'side': side}
         # a raised both-sides measurement fails both rows (pre-existing); a one-side NaN only its own
         failures = list(both_failures) + [k for k in refused if k.endswith(f'_{side}')]
+        # why each entry of ``failures`` failed, keyed exactly as ``failed`` lists it: a raised
+        # both-sides measurement appears with both side suffixes in both rows, a refused CE side only
+        # in its own row
+        reasons = dict(both_reasons)
+        reasons.update({k: 'NaN@_center_edge_angle_or_nan: lateral acetabular edge not above the femoral '
+                        'head centre' for k in refused if k.endswith(f'_{side}')})
 
         # The hip / knee / ankle crops are shared by every measurement below that
         # needs them; splitting is expensive, so it is done once per leg.
@@ -541,13 +599,14 @@ def measure_case(path: Path) -> list:
         except MEASUREMENT_ERRORS as exc:
             log.warning('%s %s: cannot split into hip/knee/ankle: %s: %s', case, side, type(exc).__name__, exc)
             masks = None
+            split_reason = f'split_ct_image failed: {_failure_reason(exc)}'
 
         _measure(row, failures, ('ccd', 'ccd_projected'),
-                 lambda: calculate_ccd_ct(leg, side=side, segmentation_label=FEMUR_LABEL))
-        _measure(row, failures, 'femur_length', lambda: calculate_bone_length_ct(leg, FEMUR_LABEL))
-        _measure(row, failures, 'tibia_length', lambda: calculate_bone_length_ct(leg, TIBIA_LABEL))
+                 lambda: calculate_ccd_ct(leg, side=side, segmentation_label=FEMUR_LABEL), reasons=reasons)
+        _measure(row, failures, 'femur_length', lambda: calculate_bone_length_ct(leg, FEMUR_LABEL), reasons=reasons)
+        _measure(row, failures, 'tibia_length', lambda: calculate_bone_length_ct(leg, TIBIA_LABEL), reasons=reasons)
         _measure(row, failures, 'femoral_offset',
-                 lambda: calculate_femoral_offset_projected(leg, side=side, femur_label=FEMUR_LABEL, ct=True))
+                 lambda: calculate_femoral_offset_projected(leg, side=side, femur_label=FEMUR_LABEL, ct=True), reasons=reasons)
 
         knee_flags = ''
         if masks is None:
@@ -556,21 +615,22 @@ def measure_case(path: Path) -> list:
             for key in ('femoral_torsion', 'tibial_torsion', 'mechanical_axis_deviation', 'hip_knee_ankle_angle'):
                 row[key] = np.nan
                 failures.append(key)
+                reasons[key] = split_reason
         else:
             knee, ankle = masks[1], masks[2]
             knee_flags = condylar_qc(knee, side)
             _measure(row, failures, 'femoral_torsion',
-                     lambda: calculate_femoral_torsion_ct(leg, knee, side=side, segmentation_label=FEMUR_LABEL))
+                     lambda: calculate_femoral_torsion_ct(leg, knee, side=side, segmentation_label=FEMUR_LABEL), reasons=reasons)
             _measure(row, failures, 'tibial_torsion',
                      # pass the Segmentations, not bare arrays, so their spacing reaches the
                      # in-plane isotropy check of the index-space angle composition (task #10)
                      lambda: calculate_tibial_torsion(knee, ankle, TIBIA_LABEL, TIBIA_LABEL,
-                                                      FIBULA_LABEL, side=side))
+                                                      FIBULA_LABEL, side=side), reasons=reasons)
             _measure(row, failures, 'mechanical_axis_deviation',
                      lambda: calculate_mechanical_axis_deviation(leg, femur_label=FEMUR_LABEL,
                                                                  tibia_label=TIBIA_LABEL, fibula_label=FIBULA_LABEL,
                                                                  patella_label=PATELLA_LABEL, hip_label=PELVIS_LABEL,
-                                                                 side=side, masks=masks))
+                                                                 side=side, masks=masks), reasons=reasons)
             # calculate_hip_knee_ankle_angle returns the deviation from a straight leg axis;
             # 180 - deviation is the hip-knee-ankle angle in the usual clinical convention
             # (~180 degrees straight, < 180 varus).
@@ -578,7 +638,7 @@ def measure_case(path: Path) -> list:
                      lambda: 180. - calculate_hip_knee_ankle_angle(leg, femur_label=FEMUR_LABEL,
                                                                    tibia_label=TIBIA_LABEL, fibula_label=FIBULA_LABEL,
                                                                    patella_label=PATELLA_LABEL, hip_label=PELVIS_LABEL,
-                                                                   side=side, masks=masks))
+                                                                   side=side, masks=masks), reasons=reasons)
 
         row['center_edge_angle'] = both.get(f'center_edge_angle_{side}', np.nan)
         row['acetabular_version'] = both.get(f'acetabular_version_{side}', np.nan)
@@ -591,6 +651,7 @@ def measure_case(path: Path) -> list:
         row['qc_flags'] = ';'.join(f for f in (flags[side], murphy_qc(leg, side), knee_flags,
                                                plausibility_flags(leg, side, row)) if f)
         row['failed'] = ';'.join(sorted(set(failures)))
+        row['failure_reasons'] = _join_reasons(reasons)
         row['status'] = 'ok' if not failures else 'partial'
         row['seconds'] = round(time.time() - started, 1)
         rows.append(row)
@@ -611,7 +672,8 @@ def _worker(path_str: str) -> list:
     except Exception as exc:  # a broken file must not take the pool down
         case = path.name.split('.')[0].replace('_seg', '')
         log.error('%s: %s: %s', case, type(exc).__name__, exc)
-        return [{'case': case, 'side': side, 'status': 'error', 'failed': f'{type(exc).__name__}: {exc}'}
+        return [{'case': case, 'side': side, 'status': 'error', 'failed': f'{type(exc).__name__}: {exc}',
+                 'failure_reasons': f'case={_failure_reason(exc)}'}
                 for side in ('left', 'right')]
 
 
@@ -643,6 +705,24 @@ def discover_cases(inputs: list, cohort_status: Path = None, verdicts: set = Non
     return sorted(set(paths))
 
 
+def _check_header(csv_path: Path):
+    """Refuse a shard CSV whose header is not the current ``FIELDNAMES``.
+
+    Appending rows of one layout under another's header silently shifts every column after the first
+    difference, and merging two layouts mixes tables from different code. Since the
+    ``failure_reasons`` column (2026-12-07) a shard written before it is one such file.
+    :param csv_path: A shard CSV that exists.
+    :return: None.
+    :raises ValueError: If the file's header differs from ``FIELDNAMES``; the message names the file
+        and both headers. Re-run into a fresh output directory, or with ``--overwrite``.
+    """
+    with open(csv_path, newline='') as fh:
+        header = next(csv.reader(fh), [])
+    if header != FIELDNAMES:
+        raise ValueError(f'{csv_path} has header {header}, expected {FIELDNAMES}: it was written by other code; '
+                         'use a fresh output directory or --overwrite')
+
+
 def _read_done(csv_path: Path) -> set:
     """Read the case ids already present in a shard CSV, for resuming a run.
 
@@ -651,6 +731,7 @@ def _read_done(csv_path: Path) -> set:
     """
     if not csv_path.exists():
         return set()
+    _check_header(csv_path)
     with open(csv_path, newline='') as fh:
         return {row['case'] for row in csv.DictReader(fh) if row.get('case')}
 
@@ -703,6 +784,8 @@ def merge_shards(out_dir: Path, output: Path):
     if not shards:
         raise SystemExit(f'no shard_*.csv found in {out_dir}')
 
+    for shard in shards:  # refuse before reading any row, so a mixed directory writes nothing
+        _check_header(shard)
     rows = []
     for shard in shards:
         with open(shard, newline='') as fh:
