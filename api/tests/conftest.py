@@ -5,6 +5,7 @@ docker subprocess, so the HTTP + orchestration logic can be tested without a GPU
 Redis, or docker. App/client/db fixtures are added as those layers land.
 """
 import json
+import subprocess as _subprocess
 from pathlib import Path
 
 import nibabel as nib
@@ -12,6 +13,26 @@ import numpy as np
 import pytest
 
 from api.settings import Settings
+
+
+# captured before any test patches subprocess.run, so the fake can delegate non-docker commands (git)
+_REAL_RUN = _subprocess.run
+
+
+@pytest.fixture(autouse=True)
+def _no_dotenv(monkeypatch):
+    """Stop every ``Settings()`` built during a test from reading the developer's ``.env`` files.
+
+    ``Settings`` loads the repo-root ``.env`` and ``api/.env`` (see ``api/settings.py``). Those
+    are untracked, per-machine files, so a key set there (for example ``MORPH_API_NNUNET_IMAGE``)
+    would silently override what a test configures and make the suite pass or fail depending on
+    whose checkout it runs in. Real environment variables still apply; tests set or delete those
+    explicitly with ``monkeypatch``.
+
+    :param monkeypatch: pytest's monkeypatch fixture; the config change is undone after the test.
+    :return: None.
+    """
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
 
 
 @pytest.fixture
@@ -69,6 +90,8 @@ def fake_docker_run():
 
     def _factory(returncode: int = 0, malformed: bool = False):
         def _run(cmd, *args, **kwargs):
+            if not cmd or cmd[0] != "docker":
+                return _REAL_RUN(cmd, *args, **kwargs)
             # locate the host path of the bind mount (-v host:container)
             mount = next((c for c in cmd if isinstance(c, str) and ":/app/" in c), None)
             host_dir = Path(mount.split(":")[0]) if mount else None

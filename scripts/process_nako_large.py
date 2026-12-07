@@ -6,8 +6,12 @@ halves are measured (CCD, Murphy antetorsion, alpha angle, acetabular anteversio
 angle, projected femoral offset, cartilage thickness) and written to
 ``<output-dir>/results_chunk_<N>.csv`` in the layout of the original cohort tables: one row per
 (Patient, Side), where Side is the PATIENT side (the image-left half is the patient's right), plus
-an appended ``qc_flags`` column holding the Murphy femoral-neck QC flags of that hip
-(:func:`morphometry.femur.murphy_neck_base_qc`; empty when the neck looks sound).
+two appended columns: ``AT_murphy_headline``, the Murphy antetorsion measured against the line
+through both femoral head centres (the NaKo readers' reference;
+:func:`morphometry.measurements.hip.calculate_anteversion_head_line`), and ``qc_flags``, holding the
+Murphy femoral-neck QC flags of that hip (:func:`morphometry.femur.murphy_neck_base_qc`) and
+``at_headline_fallback:x_axis`` when the head line could not be established and
+``AT_murphy_headline`` was measured against the image x-axis instead (empty when all is sound).
 A ``results_chunk_<N>.meta.json`` next to it records the git commit, date and arguments, so every
 table is traceable to the code that produced it. An existing chunk CSV is never overwritten unless
 ``--overwrite`` is given. Failures are caught per measurement and written as NaN.
@@ -36,7 +40,8 @@ sys.path.append(str(REPO_ROOT))
 import pandas as pd
 import numpy as np
 
-from morphometry.measurements.hip import calculate_ccd, calculate_anteversion, calculate_acetabular_anteversion, \
+from morphometry.measurements.hip import calculate_ccd, calculate_anteversion, calculate_anteversion_head_line, \
+    calculate_acetabular_anteversion, \
     calculate_alpha_angle, calculate_acetabular_depth, calculate_center_edge_angle, \
     calculate_cartilage_thickness_knn, calculate_femoral_offset, calculate_femoral_offset_projected
 from morphometry.femur import get_murphy_neck_qc
@@ -45,6 +50,13 @@ from morphometry.image_io import Segmentation, split_image_left_right
 DEFAULT_INPUT_ROOT = '/hpcwork/p0021834/workspace_simon/nako'
 DEFAULT_OUTPUT_DIR = '/home/sw521914/Data/nako'
 COLUMNS = ['CCD', 'AT_murphy', 'AA_anterior', 'AA_posterior', 'AAV', 'CE', 'Offset', 'Cartilage_thickness']
+#: The cartilage statistics that follow ``COLUMNS`` in the historical layout. Created up front so a
+#: table with no results (an empty partial file) has the same header as a filled one, which the
+#: header check in :func:`_check_header` relies on.
+CARTILAGE_COLUMNS = ['Cartilage_thickness (mean)', 'Cartilage_thickness (std)', 'Cartilage_thickness (min)',
+                     'Cartilage_thickness (max)']
+#: The QC flag written to both rows of a case whose ``AT_murphy_headline`` fell back to the x-axis.
+HEADLINE_FALLBACK_FLAG = 'at_headline_fallback:x_axis'
 
 
 def _nan_result(patient_id: str, load_failed: bool = False) -> dict:
@@ -60,7 +72,8 @@ def _nan_result(patient_id: str, load_failed: bool = False) -> dict:
             'aa_left': nan2, 'aa_right': nan2, 'aav_left': np.nan, 'aav_right': np.nan,
             'cea_left': np.nan, 'cea_right': np.nan, 'offset_left': np.nan, 'offset_right': np.nan,
             'cartilage_thickness_left': nan4, 'cartilage_thickness_right': nan4,
-            'murphy_qc_left': '', 'murphy_qc_right': ''}
+            'murphy_qc_left': '', 'murphy_qc_right': '',
+            'fat_headline_left': np.nan, 'fat_headline_right': np.nan, 'fat_headline_reference': ''}
 
 
 def f(patient):
@@ -78,15 +91,15 @@ def f(patient):
         return _nan_result(patient.name.split('.')[0], load_failed=True)
 
     try:
-        # ccd_left, _ = calculate_ccd(mask_left, None, 'left', 1, isotropic=True, plot=p)
-        _, ccd_left = calculate_ccd(mask_left, None, 'left', 1, isotropic=True, plot=False)  # use projected ccd
+        # 3-D neck-shaft angle (since 2026-11-24; the coronal projection, the second return value, inflates
+        # the CCD of anteverted necks -- see CLAUDE.md, Hip)
+        ccd_left, _ = calculate_ccd(mask_left, None, 'left', 1, isotropic=True, plot=False)
     except Exception as e:
         print(f"Error calculating CCD for left side of patient {patient.name}: {e}")
         ccd_left = np.nan
 
     try:
-        # ccd_right, _ = calculate_ccd(mask_right, None, 'right', 1, isotropic=True, plot=p)
-        _, ccd_right = calculate_ccd(mask_right, None, 'right', 1, isotropic=True, plot=False)
+        ccd_right, _ = calculate_ccd(mask_right, None, 'right', 1, isotropic=True, plot=False)
     except Exception as e:
         print(f"Error calculating CCD for right side of patient {patient.name}: {e}")
         ccd_right = np.nan
@@ -102,6 +115,15 @@ def f(patient):
     except Exception as e:
         print(f"Error calculating FAT for right side of patient {patient.name}: {e}")
         fat_right = np.nan
+
+    # antetorsion against the inter-head line (the readers' reference) on the whole mask; a failed
+    # side is NaN inside, and the reference says whether the x-axis fallback fired ('' = it raised)
+    try:
+        fat_headline_left, fat_headline_right, fat_headline_reference = calculate_anteversion_head_line(
+            mask, 1, isotropic=True, plot=False)
+    except Exception as e:
+        print(f"Error calculating head-line FAT for patient {patient.name}: {e}")
+        fat_headline_left, fat_headline_right, fat_headline_reference = np.nan, np.nan, ''
 
     try:
         aa_left = calculate_alpha_angle(mask_left, 'left', 1, isotropic=True, plot=False)
@@ -166,7 +188,9 @@ def f(patient):
             'aa_left': aa_left, 'aa_right': aa_right, 'aav_left': aav[0], 'aav_right': aav[1],
             'cea_left': cea[0], 'cea_right': cea[1], 'offset_left': offset_left, 'offset_right': offset_right,
             'cartilage_thickness_left': cartilage_thickness_left,'cartilage_thickness_right': cartilage_thickness_right,
-            **murphy_qc}
+            **murphy_qc,
+            'fat_headline_left': fat_headline_left, 'fat_headline_right': fat_headline_right,
+            'fat_headline_reference': fat_headline_reference}
 
 
 def build_table(results: list, patients: list) -> pd.DataFrame:
@@ -176,9 +200,13 @@ def build_table(results: list, patients: list) -> pd.DataFrame:
     patient's right. Values are rounded to one decimal. The bare ``Cartilage_thickness`` column is
     kept (empty) because the original files have it.
 
-    A ``qc_flags`` column is appended after those historical columns: the ``;``-separated
-    ``name:value`` flags of :func:`morphometry.femur.murphy_neck_base_qc` for that hip's Murphy
-    neck landmarks (empty when the neck looks sound). ``AT_murphy`` is written whether or not the
+    Two columns are appended after those historical columns. ``AT_murphy_headline`` is the Murphy
+    antetorsion against the inter-head line (``fat_headline_*``), same side mapping and rounding.
+    ``qc_flags`` holds the ``;``-separated ``name:value`` flags of
+    :func:`morphometry.femur.murphy_neck_base_qc` for that hip's Murphy neck landmarks, followed by
+    ``at_headline_fallback:x_axis`` on both rows of a case whose head line could not be established
+    (``fat_headline_reference == 'x_axis'``), so a fallback value is never silently pooled with
+    head-line values (empty when all is sound). ``AT_murphy`` is written whether or not the
     hip is flagged -- the flag says the antetorsion of that row should not be trusted without
     looking at the mask, not that it was changed.
     :param results: Dicts as returned by :func:`f`.
@@ -186,7 +214,7 @@ def build_table(results: list, patients: list) -> pd.DataFrame:
     :return: The table, indexed by (Patient, Side).
     """
     index = pd.MultiIndex.from_product([patients, ['right', 'left']], names=['Patient', 'Side'])
-    df = pd.DataFrame(columns=COLUMNS, index=index)
+    df = pd.DataFrame(columns=COLUMNS + CARTILAGE_COLUMNS, index=index)
 
     for x in results:
         patient = x['patient']
@@ -214,11 +242,16 @@ def build_table(results: list, patients: list) -> pd.DataFrame:
         df.loc[(patient, 'left'), 'Cartilage_thickness (max)'] = round(x['cartilage_thickness_right'][3], 1)
 
     # appended after the original columns so the historical layout is untouched up to here
+    df['AT_murphy_headline'] = np.nan
     df['qc_flags'] = ''
     for x in results:
         patient = x['patient']
-        df.loc[(patient, 'right'), 'qc_flags'] = x.get('murphy_qc_left', '')
-        df.loc[(patient, 'left'), 'qc_flags'] = x.get('murphy_qc_right', '')
+        df.loc[(patient, 'right'), 'AT_murphy_headline'] = round(x.get('fat_headline_left', np.nan), 1)
+        df.loc[(patient, 'left'), 'AT_murphy_headline'] = round(x.get('fat_headline_right', np.nan), 1)
+        fallback = [HEADLINE_FALLBACK_FLAG] if x.get('fat_headline_reference', '') == 'x_axis' else []
+        for row_side, image_side in (('right', 'left'), ('left', 'right')):
+            flags = [x.get(f'murphy_qc_{image_side}', '')] + fallback
+            df.loc[(patient, row_side), 'qc_flags'] = ';'.join(flag for flag in flags if flag)
 
     return df
 
@@ -304,20 +337,49 @@ def _read_table(path: Path) -> pd.DataFrame:
     return pd.read_csv(path, index_col=[0, 1], dtype={'Patient': str, 'Side': str})
 
 
+def _expected_header() -> str:
+    """The CSV header line :func:`build_table` writes (index names, then every column).
+
+    :return: The header line, without the newline.
+    """
+    return build_table([], []).to_csv().splitlines()[0]
+
+
+def _check_header(header: str, path: Path):
+    """Refuse a chunk file written with a different column layout than the current code's.
+
+    A partial file from an older commit (e.g. before ``AT_murphy_headline``) resumed by newer code
+    would otherwise only fail when the chunk is finalised, hours later, and in the other direction
+    pandas would pad the missing column silently; a final chunk of another layout would be merged
+    into a table of mixed provenance. Either way the fix is a fresh run of that chunk.
+    :param header: The file's header line.
+    :param path: The file, for the message.
+    :raises ValueError: If ``header`` is not :func:`_expected_header`.
+    """
+    expected = _expected_header()
+    if header != expected:
+        raise ValueError(f'{path} was written with a different column layout than this code writes '
+                         f'(file: {header!r}; expected: {expected!r}); it comes from another commit. '
+                         f'Re-run that chunk with --overwrite (or into a fresh --output-dir).')
+
+
 def _load_partial(partial: Path) -> pd.DataFrame:
     """Read the partial chunk file, dropping a case torn by a kill mid-write.
 
     A case is complete when both of its rows (right and left) are present and the file ends with a
     newline; a torn trailing line is cut off and an incomplete case is dropped, so it is recomputed.
     The file is rewritten if anything was dropped, and deleted if not even its header is complete.
+    A complete header of another column layout is refused before the file is touched.
     :param partial: The partial CSV.
     :return: The complete rows, indexed by (Patient, Side) (empty if nothing usable was left).
+    :raises ValueError: If the partial file's header is not the one :func:`build_table` writes.
     """
     text = partial.read_text()
     text = text[:text.rfind('\n') + 1]  # cut a torn trailing line ('' if no line is complete)
     if not text:
         partial.unlink()
         return build_table([], [])
+    _check_header(text.split('\n', 1)[0], partial)  # before anything is rewritten
     partial.write_text(text)
     table = _read_table(partial)
     sides = table.groupby(level=0).size()
@@ -495,7 +557,8 @@ def merge_chunks(out_dir: Path, output: Path, overwrite: bool, expected_chunks: 
     :param overwrite: Whether an existing merged file may be replaced.
     :param expected_chunks: The number of chunks the cohort was split into.
     :raises FileNotFoundError: If a chunk is missing or unfinished.
-    :raises ValueError: If a (Patient, Side) row occurs more than once.
+    :raises ValueError: If a (Patient, Side) row occurs more than once, or a chunk was written with
+        another column layout (another commit; see :func:`_check_header`).
     """
     check_writable(output, overwrite)
     chunk_number = lambda p: int(re.search(r'_(\d+)(\.partial)?\.csv$', p.name).group(1))
@@ -509,6 +572,9 @@ def merge_chunks(out_dir: Path, output: Path, overwrite: bool, expected_chunks: 
     if missing or unfinished:
         raise FileNotFoundError(f'in {out_dir}: missing chunks {missing}, unfinished chunks {unfinished} '
                                 f'(expected {expected_chunks})')
+    for c in sorted(finished):
+        with open(finished[c]) as fh:
+            _check_header(fh.readline().rstrip('\n'), finished[c])
     merged = pd.concat([_read_table(finished[c]) for c in sorted(finished)])
     duplicated = merged.index[merged.index.duplicated()].unique()
     if len(duplicated):

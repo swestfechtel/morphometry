@@ -8,6 +8,7 @@ femoral offset). Landmark/reference helpers they rely on stay in
 "left"/"right" refers to the image side, not the patient side.
 """
 import logging
+from dataclasses import dataclass
 
 import numpy as np
 import pyvista as pv
@@ -49,6 +50,42 @@ from matplotlib import pyplot as plt
 # it. An application that wants these records in its own log should attach a handler to
 # ``logging.getLogger('morphometry')``; a library must not configure logging itself.
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class HipLandmarks:
+    """
+    The landmarks a hip measurement is computed from, together with the value they give.
+
+    Returned by the ``get_*_landmarks`` functions of this module (``get_ccd_landmarks``,
+    ``get_femoral_offset_projected_landmarks``, ``get_anteversion_head_line_landmarks``,
+    ``get_acetabular_anteversion_landmarks``, ``get_center_edge_landmarks``), which hold the landmark search of the matching
+    ``calculate_*`` measurement; the measurement reads its value from here, so the value and the
+    landmarks can never disagree. The container is generic: each getter documents which point and
+    scalar keys it fills.
+
+    Frame rule. ``points_index`` holds every landmark as a float ``(3,)`` index point **in the frame
+    the value is computed in**. For a right image half that is measured as the mirror of a left one
+    (the CCD) this is the *mirrored* half's index frame, not the half that was passed in.
+    ``points_physical`` holds the same keys converted to world millimetres with the ``Image`` whose
+    index frame the point is in (the affine for a nibabel image, i.e. RAS mm; the continuous-index
+    transform for a SimpleITK image, i.e. LPS mm). Because ``mirror_image_left_right`` keeps every voxel's physical
+    position, a mirrored-frame landmark converted with the mirrored image lands where the anatomy is.
+    Use ``points_physical`` for display and for anything combining landmarks of different halves.
+
+    :param values: Image side (``'left'`` / ``'right'``) -> the measured value. A getter measuring
+        one side fills only that side. NaN marks a side whose measurement failed, for consumers that
+        merge several getters' results.
+    :param points_index: Landmark name -> float ``(3,)`` index point, in the value's frame (see above).
+    :param points_physical: Landmark name -> float ``(3,)`` world point in mm, same keys as
+        ``points_index``.
+    :param scalars: Further named numbers or strings that come with the measurement (e.g. a radius,
+        a secondary angle).
+    """
+    values: dict[str, float]
+    points_index: dict[str, np.ndarray]
+    points_physical: dict[str, np.ndarray]
+    scalars: dict[str, float | str]
 
 
 def calculate_ccd(hip_image: Image, knee_image: Image = None, side: str = 'left', segmentation_label: int = 1, isotropic: bool = False, x_ratio: float = 1., debug: bool = False, plot: plt.Axes | pv.Plotter | bool = False) -> Tuple[float, float] | Tuple[float, float, plt.Figure]:
@@ -100,25 +137,31 @@ def calculate_ccd(hip_image: Image, knee_image: Image = None, side: str = 'left'
     """
     assert side in ['left', 'right'], 'Side must be either "left" or "right"'
 
-    if side == 'right':  # measure the mirror of a left half with the left-side code (see below)
-        hip_image = mirror_image_left_right(hip_image)
-        knee_image = mirror_image_left_right(knee_image) if knee_image is not None else None
-    search_side = 'left'  # the landmark searches only ever see a left half
+    if knee_image is None:
+        # The hip-only path (NaKo): the landmark search and the value live in ``get_ccd_landmarks``,
+        # so the value reported here and the landmarks it exposes are one computation.
+        landmarks = get_ccd_landmarks(hip_image, side, segmentation_label, isotropic, x_ratio)
+        ccd, ccd_projected = landmarks.values[side], landmarks.scalars['ccd_projected']
+        femoral_head_center = landmarks.points_index['head_center']
+        femoral_neck_center = landmarks.points_index['neck_center']
+        shaft_axis_low = landmarks.points_index['shaft_low']
+        shaft_axis_high = landmarks.points_index['shaft_high']
+        if plot:
+            if side == 'right':
+                # the index points are in the mirrored half's frame; the overlays below convert them
+                # with the image of that frame (the mirror keeps every voxel's physical position)
+                hip_image = mirror_image_left_right(hip_image)
+            hip_mask = hip_image.array
+    else:
+        if side == 'right':  # measure the mirror of a left half with the left-side code (see below)
+            hip_image = mirror_image_left_right(hip_image)
+            knee_image = mirror_image_left_right(knee_image)
 
-    hip_mask = hip_image.array
-    r, femoral_head_center = get_femoral_head_center(hip_mask, side=search_side, segmentation_label=segmentation_label, x_ratio=x_ratio, isotropic=isotropic, spacing=hip_image.spacing)
-    femoral_neck_points, femoral_neck_center = get_femoral_neck_center(hip_mask, (r, femoral_head_center), side=search_side, segmentation_label=segmentation_label, x_ratio=x_ratio)
+        hip_mask = hip_image.array
+        knee_mask = knee_image.array
+        _, femoral_head_center, femoral_neck_center, shaft_axis_low, shaft_axis_high = _ccd_landmark_search(
+            hip_image, knee_mask, segmentation_label, isotropic, x_ratio)
 
-    knee_mask = knee_image.array if knee_image else None
-
-    shaft_axis_low, shaft_axis_high = get_femoral_shaft_axis(hip_mask, knee_mask, femur_label=segmentation_label,
-                                                             isotropic=isotropic)
-
-    if not isotropic:
-        # femoral_neck_center[2] -= 1  # correction because algorithm seems to over-estimate the femoral neck center by one voxel in z direction
-        pass
-
-    if knee_image is not None:
         femoral_head_center_orig = femoral_head_center.copy()
         femoral_neck_center_orig = femoral_neck_center.copy()
         shaft_axis_low_orig, shaft_axis_high_orig = shaft_axis_low.copy(), shaft_axis_high.copy()
@@ -128,41 +171,10 @@ def calculate_ccd(hip_image: Image, knee_image: Image = None, side: str = 'left'
         shaft_axis_low = knee_image.transform_index_to_physical_point(shaft_axis_low)
         shaft_axis_high = hip_image.transform_index_to_physical_point(shaft_axis_high)
 
+        ccd, ccd_projected = _ccd_angles(femoral_head_center, femoral_neck_center, shaft_axis_low, shaft_axis_high)
+
     if debug:
         print(f'Femoral head center: {femoral_head_center}, femoral neck center: {femoral_neck_center}, femoral shaft axis: {(shaft_axis_low, shaft_axis_high)}')
-
-    # Calculate the angle between the femoral neck axis and the femoral shaft axis
-    neck_vector = femoral_neck_center - femoral_head_center
-    shaft_vector = shaft_axis_high - shaft_axis_low
-
-    ccd = calculate_angle_between_vectors(neck_vector.astype('float32'), shaft_vector.astype('float32'))
-    ccd = 180 - ccd if ccd < 90 else ccd
-
-    # also calculate the projected ccd
-    # https://math.stackexchange.com/questions/2305792/3d-projection-on-a-2d-plane-weak-maths-ressources
-    """
-    projection_plane_index = femoral_head_center[1]
-    origin = np.array([hip_mask.shape[0] // 2, 0, hip_mask.shape[2] // 2])
-    projection_plane_center = np.array([origin[0], projection_plane_index, origin[2]])
-    d = np.linalg.norm(projection_plane_center - origin)
-    femoral_neck_center_projected = np.array([femoral_neck_center[0], femoral_neck_center[2]]) * (d / femoral_neck_center[1])
-    femoral_head_center_projected = np.array([femoral_head_center[0], femoral_head_center[2]]) * (d / femoral_head_center[1])
-    femoral_shaft_axis_1_projected = np.array([shaft_axis_high[0], shaft_axis_high[2]]) * (d / shaft_axis_high[1])
-    femoral_shaft_axis_0_projected = np.array([shaft_axis_low[0], shaft_axis_low[2]]) * (d / shaft_axis_low[1])
-    neck_vector_projected = femoral_neck_center_projected - femoral_head_center_projected
-    shaft_vector_projected = femoral_shaft_axis_1_projected - femoral_shaft_axis_0_projected
-    projected_ccd = calculate_angle_between_vectors(neck_vector_projected.astype('float32'), shaft_vector_projected.astype('float32'))
-    """
-    femoral_neck_center_projected = np.array([femoral_neck_center[0], 0, femoral_neck_center[2]])
-    femoral_head_center_projected = np.array([femoral_head_center[0], 0, femoral_head_center[2]])
-    shaft_axis_high_projected = np.array([shaft_axis_high[0], 0, shaft_axis_high[2]])
-    shaft_axis_low_projected = np.array([shaft_axis_low[0], 0, shaft_axis_low[2]])
-
-    neck_vector_projected = femoral_neck_center_projected - femoral_head_center_projected
-    shaft_vector_projected = shaft_axis_high_projected - shaft_axis_low_projected
-    ccd_projected = calculate_angle_between_vectors(neck_vector_projected.astype('float32'), shaft_vector_projected.astype('float32'))
-
-    ccd_projected = 180 - ccd_projected if ccd_projected < 90 else ccd_projected
 
     if plot:
         if knee_image is not None:
@@ -221,6 +233,138 @@ def calculate_ccd(hip_image: Image, knee_image: Image = None, side: str = 'left'
         plot.add_lines(np.array([shaft_axis_high, shaft_axis_low]), color='r')
 
     return ccd, ccd_projected
+
+def _index_to_physical(image: Image, index: np.ndarray) -> np.ndarray:
+    """
+    Convert a continuous (float) index point to a world point, for either image backend.
+
+    ``Image.transform_index_to_physical_point`` takes a float index on the nibabel backend, but on the
+    SimpleITK backend it calls ``TransformIndexToPhysicalPoint``, which only accepts integer indices
+    and raises ``TypeError`` for the sub-voxel landmarks the ``get_*_landmarks`` functions return. This
+    helper uses the continuous-index transform there instead. It is local to the landmark getters on
+    purpose: changing ``Image`` itself could move measurements that go through it.
+    :param image: The image whose index frame ``index`` is in.
+    :param index: A ``(3,)`` index point (may be fractional).
+    :return: The world point as a new float ``(3,)`` array (RAS mm for nibabel, LPS mm for SimpleITK).
+    """
+    if image.type == 'nibabel':
+        return np.array(image.transform_index_to_physical_point(index), dtype=float)
+    return np.array(image.image.TransformContinuousIndexToPhysicalPoint(tuple(map(float, index))), dtype=float)
+
+
+def _physical_to_index(image: Image, point: np.ndarray) -> np.ndarray:
+    """
+    Convert a world point to a continuous (float) index point, for either image backend.
+
+    The inverse of ``_index_to_physical``: on the SimpleITK backend
+    ``Image.transform_physical_point_to_index`` rounds to an integer index, so the continuous-index
+    transform is used there instead.
+    :param image: The image whose index frame is wanted.
+    :param point: A ``(3,)`` world point in that image's physical frame.
+    :return: The index point as a new float ``(3,)`` array, not rounded.
+    """
+    if image.type == 'nibabel':
+        return np.array(image.transform_physical_point_to_index(point), dtype=float)
+    return np.array(image.image.TransformPhysicalPointToContinuousIndex(tuple(map(float, point))), dtype=float)
+
+
+def _ccd_landmark_search(hip_image: Image, knee_mask: Optional[np.ndarray], segmentation_label: int,
+                         isotropic: bool, x_ratio: float) -> Tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Run the CCD landmark searches on an image half that is already in the left-side frame.
+
+    Shared by ``get_ccd_landmarks`` (hip only) and the knee path of ``calculate_ccd``. The caller is
+    responsible for mirroring a right half first (``mirror_image_left_right``): the searches here are
+    always run with ``side='left'``.
+    :param hip_image: The proximal-femur segmentation, in the left-side (possibly mirrored) frame.
+    :param knee_mask: The knee mask in the same frame, or ``None`` to take the shaft axis from the hip
+        mask alone.
+    :param segmentation_label: The label of the femur in the segmentation mask.
+    :param isotropic: Whether the image has isotropic voxels.
+    :param x_ratio: Slice-axis scale factor for the head- and neck-centre searches (see ``calculate_ccd``).
+    :return: ``(r, head_center, neck_center, shaft_low, shaft_high)``: the head radius in in-plane
+        voxels and the four landmarks as index points of ``hip_image`` (``shaft_low`` is an index of
+        the knee mask when one is given).
+    """
+    search_side = 'left'  # the landmark searches only ever see a left half
+    hip_mask = hip_image.array
+    r, femoral_head_center = get_femoral_head_center(hip_mask, side=search_side, segmentation_label=segmentation_label, x_ratio=x_ratio, isotropic=isotropic, spacing=hip_image.spacing)
+    _, femoral_neck_center = get_femoral_neck_center(hip_mask, (r, femoral_head_center), side=search_side, segmentation_label=segmentation_label, x_ratio=x_ratio)
+    shaft_axis_low, shaft_axis_high = get_femoral_shaft_axis(hip_mask, knee_mask, femur_label=segmentation_label,
+                                                             isotropic=isotropic)
+    return r, femoral_head_center, femoral_neck_center, shaft_axis_low, shaft_axis_high
+
+
+def _ccd_angles(femoral_head_center: np.ndarray, femoral_neck_center: np.ndarray, shaft_axis_low: np.ndarray,
+                shaft_axis_high: np.ndarray) -> Tuple[float, float]:
+    """
+    The 3-D and the coronally projected CCD angle from the four CCD landmarks.
+
+    The arithmetic is the one ``calculate_ccd`` has always used (float32 vectors, folded to the
+    obtuse angle); keep it bit-identical, the NaKo CCD rows depend on it.
+    :param femoral_head_center: Femoral head centre (index or physical point; all four in one frame).
+    :param femoral_neck_center: Distal endpoint of the femoral neck axis.
+    :param shaft_axis_low: Distal point of the femoral shaft axis.
+    :param shaft_axis_high: Proximal point of the femoral shaft axis.
+    :return: ``(ccd, ccd_projected)`` in degrees, both in [90, 180]. The projection zeroes the second
+        (index y / anterior-posterior) component of every point.
+    """
+    # Calculate the angle between the femoral neck axis and the femoral shaft axis
+    neck_vector = femoral_neck_center - femoral_head_center
+    shaft_vector = shaft_axis_high - shaft_axis_low
+
+    ccd = calculate_angle_between_vectors(neck_vector.astype('float32'), shaft_vector.astype('float32'))
+    ccd = 180 - ccd if ccd < 90 else ccd
+
+    # also calculate the projected ccd
+    femoral_neck_center_projected = np.array([femoral_neck_center[0], 0, femoral_neck_center[2]])
+    femoral_head_center_projected = np.array([femoral_head_center[0], 0, femoral_head_center[2]])
+    shaft_axis_high_projected = np.array([shaft_axis_high[0], 0, shaft_axis_high[2]])
+    shaft_axis_low_projected = np.array([shaft_axis_low[0], 0, shaft_axis_low[2]])
+
+    neck_vector_projected = femoral_neck_center_projected - femoral_head_center_projected
+    shaft_vector_projected = shaft_axis_high_projected - shaft_axis_low_projected
+    ccd_projected = calculate_angle_between_vectors(neck_vector_projected.astype('float32'), shaft_vector_projected.astype('float32'))
+
+    ccd_projected = 180 - ccd_projected if ccd_projected < 90 else ccd_projected
+    return ccd, ccd_projected
+
+
+def get_ccd_landmarks(hip_image: Image, side: str = 'left', segmentation_label: int = 1,
+                      isotropic: bool = False, x_ratio: float = 1.) -> HipLandmarks:
+    """
+    The landmarks of the hip-only CCD angle (``calculate_ccd`` with ``knee_image=None``) and its value.
+
+    ``calculate_ccd`` reads its hip-only value from here, so ``values[side]`` is bit-identical to
+    ``calculate_ccd(hip_image, None, side, ...)[0]``. There is no knee path: with a knee image the
+    shaft axis spans two series and ``calculate_ccd`` keeps its own code for that.
+
+    A right image half is measured as the mirror of a left one (``mirror_image_left_right``), as in
+    ``calculate_ccd``. Its ``points_index`` are therefore indices of the **mirrored** half, and its
+    ``points_physical`` are those indices converted with the mirrored image, which keeps every
+    voxel's physical position, so they are the true world points of the anatomy (see
+    ``HipLandmarks``). For a left half both refer to ``hip_image`` itself.
+    :param hip_image: A segmentation mask of the proximal femur (one image half, LPI).
+    :param side: Side of the image (not patient!), either 'left' or 'right'.
+    :param segmentation_label: The label of the femur in the segmentation mask.
+    :param isotropic: Whether the image has isotropic voxels.
+    :param x_ratio: Slice-axis scale factor for the head- and neck-centre searches (see ``calculate_ccd``).
+    :return: A ``HipLandmarks`` with ``values[side]`` = the 3-D CCD in degrees; points
+        ``head_center``, ``neck_center`` (distal end of the neck axis), ``shaft_low`` and
+        ``shaft_high`` (the shaft-axis endpoints); scalars ``head_radius`` (in-plane voxels) and
+        ``ccd_projected`` (degrees).
+    """
+    assert side in ['left', 'right'], 'Side must be either "left" or "right"'
+    frame_image = mirror_image_left_right(hip_image) if side == 'right' else hip_image
+    r, head, neck, low, high = _ccd_landmark_search(frame_image, None, segmentation_label, isotropic, x_ratio)
+    ccd, ccd_projected = _ccd_angles(head, neck, low, high)
+
+    points_index = {name: np.array(point, dtype=float) for name, point in
+                    (('head_center', head), ('neck_center', neck), ('shaft_low', low), ('shaft_high', high))}
+    points_physical = {name: _index_to_physical(frame_image, point) for name, point in points_index.items()}
+    return HipLandmarks(values={side: ccd}, points_index=points_index, points_physical=points_physical,
+                        scalars={'head_radius': float(r), 'ccd_projected': ccd_projected})
+
 
 def calculate_ccd_ct(femur_image: Segmentation, side: str = 'left', segmentation_label: int = 1, plot: bool | pv.Plotter = False) -> Tuple[float, float]:
     """
@@ -344,6 +488,218 @@ def calculate_anteversion(segmentation_mask: Image, side: str = 'left', segmenta
         # plot[1].set_aspect(x_ratio)
 
     return angle
+
+
+# Below this axial length (in voxels) the two femoral head centres are treated as coinciding in the
+# axial plane, so the inter-head line has no direction and the x-axis fallback is used. It is a
+# numerical-degeneracy guard, not a tuned parameter: two real head centres sit ~150-200 voxels apart.
+_HEAD_LINE_MIN_AXIAL_LENGTH = 1e-6
+
+# Exceptions a failed Murphy landmark search raises (missing lesser trochanter, empty slices, the
+# neck-base distance guard, ...). One side failing must not take the other side with it.
+_LANDMARK_ERRORS = (ValueError, RuntimeError, AssertionError, IndexError)
+
+
+def _head_line_antetorsion(left_head: np.ndarray, left_base: np.ndarray, right_head: np.ndarray,
+                           right_base: np.ndarray,
+                           reference: Optional[np.ndarray] = None) -> Tuple[float, float]:
+    """
+    Compose the signed antetorsion of both image halves against a common reference line.
+
+    Per side the angle is :func:`morphometry.geometry.signed_axial_angle` from the reference line to
+    the Murphy neck axis (passed as ``head - base``; the fold into (-90, 90] makes its direction
+    irrelevant), in the axial (x, y) plane only (every z component is ignored). Positive = antetorsion (neck turned anteriorly), negative = retrotorsion:
+    the sign of :func:`calculate_anteversion` and of the femoral torsion. With the reference equal to
+    the image x-axis ``[1, 0, 0]`` the left value equals :func:`calculate_anteversion`'s for any neck
+    axis whose head centre is medial of its base (the anatomical case).
+
+    The default reference is the inter-head line ``left_head - right_head``; since only directions
+    enter, both values are then invariant to an in-plane rotation of the whole pelvis in the scanner,
+    which the x-axis reference is not. ``side='right'`` negates x inside ``signed_axial_angle``, so a
+    mirrored pelvis gives the two values swapped.
+    :param left_head: Left (image-side) femoral head centre, parent-frame voxel index.
+    :param left_base: Left Murphy neck base, parent-frame voxel index.
+    :param right_head: Right (image-side) femoral head centre, parent-frame voxel index (i.e. the
+        right half's own index already shifted by the left half's width on x).
+    :param right_base: Right Murphy neck base, parent-frame voxel index.
+    :param reference: The reference line vector, or ``None`` for the inter-head line. The x-axis
+        fallback passes ``np.array([1., 0., 0.])``. The line is undirected (the fold makes its
+        sign irrelevant).
+    :return: ``(left, right)`` signed antetorsion angles in degrees, each in (-90, 90].
+    """
+    if reference is None:
+        reference = np.asarray(left_head, dtype=float) - np.asarray(right_head, dtype=float)
+    left = G.signed_axial_angle(reference, np.asarray(left_head, dtype=float) - left_base, 'left')
+    right = G.signed_axial_angle(reference, np.asarray(right_head, dtype=float) - right_base, 'right')
+    return left, right
+
+
+def get_anteversion_head_line_landmarks(segmentation_mask: Image, segmentation_label: int = 1,
+                                        isotropic: bool = False,
+                                        x_ratio: Optional[float] = None) -> HipLandmarks:
+    """
+    The landmarks of the head-line antetorsion (``calculate_anteversion_head_line``) and its values.
+
+    Holds the landmark search, the reference-line choice (inter-head line or the x-axis fallback) and
+    the angle composition of :func:`calculate_anteversion_head_line`, which reads its result from
+    here, so ``(values['left'], values['right'], scalars['reference'])`` is exactly what it returns.
+    See that function for the measurement and the two fallback cases.
+
+    Unlike the per-half getters (``get_ccd_landmarks``), this one takes the whole two-sided hip, so
+    its point keys carry the image side as a prefix. Every point is in the **parent** index frame of
+    ``segmentation_mask`` (a right-half landmark is the right half's own index shifted by the left
+    half's width on x), which is the frame the angles are composed in; ``points_physical`` are the
+    same points converted with ``segmentation_mask``. A side whose landmark search failed has value
+    ``np.nan`` and no point keys.
+    :param segmentation_mask: An Image of the whole (two-sided) hip segmentation mask, in LPI.
+    :param segmentation_label: The label of the femur in the segmentation mask.
+    :param isotropic: Whether the image has isotropic voxels (NaKo: ``True``).
+    :param x_ratio: Slice-thickness correction (slice spacing in in-plane voxels), passed to the
+        landmark search. ``None`` derives it from the image, ``spacing_z / spacing_x``.
+    :raises ValueError: If the in-plane voxel spacing is anisotropic, or if the landmark search fails
+        on both sides.
+    :return: A ``HipLandmarks`` with ``values['left']`` / ``values['right']`` = the signed antetorsion
+        in degrees of the two **image** halves (``np.nan`` for a failed side); points
+        ``left_head_center``, ``left_neck_base``, ``right_head_center``, ``right_neck_base`` (the
+        Murphy head centre and neck base per side, parent index frame; a failed side's are absent);
+        scalar ``reference``, ``'head_line'`` or ``'x_axis'``.
+    """
+    G.validate_in_plane_isotropy(segmentation_mask.spacing, 'anteversion (head line) hip image')
+
+    spacing = np.abs(np.asarray(segmentation_mask.spacing, dtype=float))
+    if x_ratio is None:
+        x_ratio = float(spacing[2] / spacing[0])
+
+    left_image, right_image = split_image_left_right(segmentation_mask)
+    offset = np.array([left_image.array.shape[0], 0., 0.])  # right-half index -> parent index
+
+    landmarks = {}  # side -> (head centre, neck base) in the parent index frame
+    failures = {}  # side -> the exception that ended its landmark search
+    for side, half, shift in (('left', left_image, np.zeros(3)), ('right', right_image, offset)):
+        try:
+            head, base = get_proximal_reference_line(half, side=side, method='murphy',
+                                                     segmentation_label=segmentation_label,
+                                                     isotropic=isotropic, x_ratio=x_ratio)[:2]
+        except _LANDMARK_ERRORS as exc:
+            failures[side] = exc
+            continue
+        head, base = np.asarray(head, dtype=float) + shift, np.asarray(base, dtype=float) + shift
+        if not (np.all(np.isfinite(head)) and np.all(np.isfinite(base))):
+            # a NaN landmark would slip through the degeneracy check (NaN < tol is False) and be
+            # labelled 'head_line'; treat it as a failed side instead
+            failures[side] = ValueError(f'non-finite Murphy landmark (head {head}, base {base})')
+            continue
+        landmarks[side] = (head, base)
+
+    if not landmarks:
+        raise ValueError(f'anteversion (head line): Murphy landmarks failed on both sides '
+                         f'(left: {failures["left"]!r}; right: {failures["right"]!r}).')
+
+    x_axis = np.array([1., 0., 0.])
+    if failures:
+        failed = next(iter(failures))
+        logger.warning('anteversion (head line): Murphy landmarks failed on the %s side (%r); '
+                       'measuring the other side against the image x-axis.', failed, failures[failed])
+        reference_vector, reference = x_axis, 'x_axis'
+    else:
+        head_line = landmarks['left'][0] - landmarks['right'][0]
+        if np.linalg.norm(head_line[:2]) < _HEAD_LINE_MIN_AXIAL_LENGTH:
+            logger.warning('anteversion (head line): the two femoral head centres coincide in the '
+                           'axial plane; measuring both sides against the image x-axis.')
+            reference_vector, reference = x_axis, 'x_axis'
+        else:
+            reference_vector, reference = head_line, 'head_line'
+
+    # a missing side gets placeholder landmarks whose angle is discarded below
+    placeholder = (np.zeros(3), -x_axis)
+    left_head, left_base = landmarks.get('left', placeholder)
+    right_head, right_base = landmarks.get('right', placeholder)
+    left, right = _head_line_antetorsion(left_head, left_base, right_head, right_base,
+                                         reference=reference_vector)
+    values = {'left': left if 'left' in landmarks else np.nan,
+              'right': right if 'right' in landmarks else np.nan}
+
+    points_index = {}
+    for side, (head, base) in landmarks.items():
+        points_index[f'{side}_head_center'] = np.array(head, dtype=float)
+        points_index[f'{side}_neck_base'] = np.array(base, dtype=float)
+    points_physical = {name: _index_to_physical(segmentation_mask, point)
+                       for name, point in points_index.items()}
+    return HipLandmarks(values=values, points_index=points_index, points_physical=points_physical,
+                        scalars={'reference': reference})
+
+
+def calculate_anteversion_head_line(segmentation_mask: Image, segmentation_label: int = 1,
+                                    isotropic: bool = False, x_ratio: Optional[float] = None,
+                                    plot: plt.Axes | bool = False) -> Tuple[float, float, str]:
+    """
+    Calculate the femoral antetorsion of both sides against the line through both femoral head centres.
+
+    A variant of :func:`calculate_anteversion` for the NaKo hips. The NaKo reference readers measure
+    the Murphy neck axis against the line connecting the left and right femoral head centres;
+    :func:`calculate_anteversion` measures the same axis against the image x-axis, so a pelvis
+    rotated in the scanner enters its value but not the readers'. Here both halves' Murphy lines
+    (head centre and neck base, from :func:`morphometry.femur.get_proximal_reference_line`) are
+    mapped into the parent index frame (right half: ``+ left_half.shape[0]`` on x) and composed by
+    :func:`_head_line_antetorsion` against ``left_head - right_head``, axial plane only. The head
+    centres of the reference line are the same landmarks that start the neck axes.
+
+    **Fallback to the image x-axis.** When the inter-head line cannot be established, every side
+    whose own landmarks succeeded is measured against ``[1, 0, 0]`` -- the reference of
+    :func:`calculate_anteversion`, whose value it then reproduces -- and ``reference`` is returned as
+    ``'x_axis'`` so a fallback value is never silently mixed with head-line values. Two cases:
+
+    * one side's landmark search fails (raises, or returns a non-finite landmark): that side is
+      ``np.nan``, the other side uses the x-axis;
+    * the two head centres coincide in the axial plane (axial distance below
+      ``_HEAD_LINE_MIN_AXIAL_LENGTH`` voxels): both sides use the x-axis.
+
+    Each fallback logs a WARNING naming its reason. Both sides failing raises ``ValueError``.
+
+    A right image half is handled by ``get_proximal_reference_line``'s own reflection (no right-side
+    landmark branch here), so a reflected pelvis gives the two values swapped.
+
+    The landmarks and values come from :func:`get_anteversion_head_line_landmarks`; this function
+    only adds the plot.
+    :param segmentation_mask: An Image of the whole (two-sided) hip segmentation mask, in LPI.
+    :param segmentation_label: The label of the femur in the segmentation mask.
+    :param isotropic: Whether the image has isotropic voxels (NaKo: ``True``).
+    :param x_ratio: Slice-thickness correction (slice spacing in in-plane voxels), passed to the
+        landmark search. ``None`` derives it from the image, ``spacing_z / spacing_x``, as
+        :func:`calculate_anteversion` does.
+    :param plot: A matplotlib Axes, or False. Given an Axes, the axial slice at the mean head-centre
+        height is drawn with both neck axes (red) and the reference line (cyan: inter-head line,
+        yellow dashed: x-axis fallback).
+    :raises ValueError: If the in-plane voxel spacing is anisotropic (the angle is composed from voxel
+        indices; see :func:`morphometry.geometry.validate_in_plane_isotropy`), or if the landmark
+        search fails on both sides.
+    :return: ``(left, right, reference)``: the signed antetorsion in degrees of the left and right
+        **image** halves (left = patient right; positive = antetorsion, ``np.nan`` for a side whose
+        landmarks failed) and the reference used, ``'head_line'`` or ``'x_axis'``.
+    """
+    landmarks = get_anteversion_head_line_landmarks(segmentation_mask, segmentation_label=segmentation_label,
+                                                    isotropic=isotropic, x_ratio=x_ratio)
+    left, right = landmarks.values['left'], landmarks.values['right']
+    reference = landmarks.scalars['reference']
+
+    if plot is not False:
+        sides = [s for s in ('left', 'right') if f'{s}_head_center' in landmarks.points_index]
+        heads = [landmarks.points_index[f'{s}_head_center'] for s in sides]
+        layer = int(round(float(np.mean([h[2] for h in heads]))))
+        plot.imshow(segmentation_mask.array[:, :, layer].T, cmap='gray')
+        for s in sides:
+            head, base = landmarks.points_index[f'{s}_head_center'], landmarks.points_index[f'{s}_neck_base']
+            plot.plot([base[0], head[0]], [base[1], head[1]], 'r-')
+        if reference == 'head_line':
+            left_head, right_head = heads
+            plot.plot([left_head[0], right_head[0]], [left_head[1], right_head[1]], 'c-')
+        else:
+            y = float(np.mean([h[1] for h in heads]))
+            plot.plot([0, segmentation_mask.array.shape[0] - 1], [y, y], 'y--')
+        plot.set_title(f'Antetorsion ({reference}): left {left:.1f}°, right {right:.1f}°')
+        plot.set_aspect('equal')
+
+    return left, right, reference
 
 def _reslice_femoral_neck_section(femur: np.ndarray, head_center: np.ndarray, neck_center: np.ndarray,
                                   rotation_angle: float,
@@ -730,20 +1086,43 @@ def calculate_alpha_angle(segmentation_mask: Image | np.ndarray, side: str = 'le
     return anterior_angle, posterior_angle
 
 
-def calculate_acetabular_anteversion(hip_image: Segmentation, femur_label: int = 1, acetabulum_label: int = 3, isotropic: bool = False, ct: bool = False, plot: bool | plt.Axes = False, acetabulum_radius_factor: float = 0.) -> Tuple[float, float]:
+def get_acetabular_anteversion_landmarks(hip_image: Segmentation, femur_label: int = 1, acetabulum_label: int = 3,
+                                         isotropic: bool = False, ct: bool = False,
+                                         acetabulum_radius_factor: float = 0.) -> HipLandmarks:
     """
-    Calculate the acetabular anteversion for both sides from a segmentation mask.
-    :param hip_image: A segmentation mask of the hip.
+    The landmarks of the acetabular anteversion (``calculate_acetabular_anteversion``) and its values.
+
+    Holds the landmark search and the angle composition of :func:`calculate_acetabular_anteversion`,
+    which reads its result from here, so ``(values['left'], values['right'])`` is exactly what it
+    returns. Per image half the femoral head centre is found, both rims are read on one axial slice
+    (``slice_index``, midway between the two head-centre slices) as the posterior (p1) and anterior
+    (p2) rim points, and the version is the angle between the rim line ``p1 - p2`` and the
+    perpendicular from p1 onto the inter-head line, in the axial (index x-y) plane, folded to
+    [0, 90].
+
+    Like the other whole-hip getters (``get_anteversion_head_line_landmarks``) the point keys carry
+    the image side as a prefix, but every point here is in its **own half's** index frame (the frame
+    of ``split_image_left_right``'s half, i.e. a right-side point is *not* shifted by the left half's
+    width), and ``points_physical`` converts each with that half's ``Image``, so both sides land where
+    the anatomy is in world mm. The inter-head line the value uses is composed in the parent frame
+    (the right head centre shifted by the left half's width on x).
+
+    The ``ct=True`` and ``acetabulum_radius_factor > 0`` paths (whole-leg CT, whole hip bone) run the
+    same code as before this getter existed; only the recording of the landmarks was added.
+    :param hip_image: A segmentation mask of the whole (two-sided) hip, in LPI.
     :param femur_label: The label of the femur in the segmentation mask.
-    :param acetabulum_label: The label of the acetabulum in the segmentation mask.
-    :param isotropic: Whether the image has isotropic voxels.
-    :param ct: Whether the image is a CT scan.
-    :param plot: Whether to plot the results.
-    :param acetabulum_radius_factor: If > 0, the acetabulum mask is first restricted to the
-    voxels within this multiple of the femoral head radius around the femoral head centre.
-    Use it when ``acetabulum_label`` covers the whole hip bone (as in whole-leg CT label maps)
-    rather than the acetabulum alone.
-    :return: The acetabular anteversion for both sides.
+    :param acetabulum_label: The label of the acetabulum (or, with ``acetabulum_radius_factor``, of
+        the whole hip bone) in the segmentation mask.
+    :param isotropic: Whether the image has isotropic voxels (NaKo: ``True``).
+    :param ct: Whether the image is a CT scan (head centre from ``get_femoral_head_center_ct``).
+    :param acetabulum_radius_factor: If > 0, the acetabulum mask is first narrowed to the articular
+        surface facing the femoral head, out to this multiple of the head radius (see
+        :func:`calculate_acetabular_anteversion`).
+    :return: A ``HipLandmarks`` with ``values['left']`` / ``values['right']`` = the acetabular
+        anteversion in degrees of the two **image** halves; points (half index frame, float ``(3,)``)
+        ``{left,right}_head_center`` (the femoral head centre), ``{left,right}_rim_posterior`` (p1)
+        and ``{left,right}_rim_anterior`` (p2), each rim point ``(x, y, slice_index)``; scalar
+        ``slice_index``, the axial slice both rims were read on.
     """
     # image-side halves; the right half's geometry is translated so its physical points are correct
     left_image, right_image = split_image_left_right(hip_image)
@@ -794,12 +1173,14 @@ def calculate_acetabular_anteversion(hip_image: Segmentation, femur_label: int =
     u = left_fhc[:2]  # the point of origin of the line
     v = right_fhc_adj[:2] - left_fhc[:2]  # the direction of the line
     p = p1_left  # the point the perpendicular vector goes through
-    s_left, projection_left = get_vector_through_point_perpendicular_to_line(u, v, p)  # s is the vector that goes through p1 and is perpendicular to G (i.e. u + lambda * G)
+    s_left, _ = get_vector_through_point_perpendicular_to_line(u, v, p)  # s is the vector that goes through p1 and is perpendicular to G (i.e. u + lambda * G)
 
     u = right_fhc_adj[:2]
     v = left_fhc[:2] - right_fhc_adj[:2]  # the direction of the line
+    # p1_right is in the right half's frame while the line is in the parent's; the perpendicular's
+    # direction (and hence the folded angle) does not depend on where along x p sits, so this is kept
     p = p1_right
-    s_right, projection_right = get_vector_through_point_perpendicular_to_line(u, v, p)
+    s_right, _ = get_vector_through_point_perpendicular_to_line(u, v, p)
 
     # The acetabular rim is a line, not a ray: which of its two directions p1 - p2 and the
     # perpendicular s come out as is incidental, so the angle between them is only defined
@@ -813,16 +1194,65 @@ def calculate_acetabular_anteversion(hip_image: Segmentation, femur_label: int =
     v2 = s_right.copy()
     right_aa = G.fold_to_acute(calculate_angle_between_vectors(v1, v2))
 
+    # record the landmarks (copies, so nothing above is aliased), each in its own half's frame
+    points_index = {}
+    for side, fhc, p1, p2 in (('left', left_fhc, p1_left, p2_left), ('right', right_fhc, p1_right, p2_right)):
+        points_index[f'{side}_head_center'] = np.array(fhc, dtype=float)
+        points_index[f'{side}_rim_posterior'] = np.array([p1[0], p1[1], correct_slice], dtype=float)
+        points_index[f'{side}_rim_anterior'] = np.array([p2[0], p2[1], correct_slice], dtype=float)
+    halves = {'left': left_image, 'right': right_image}
+    points_physical = {name: _index_to_physical(halves[name.split('_', 1)[0]], point)
+                       for name, point in points_index.items()}
+    return HipLandmarks(values={'left': left_aa, 'right': right_aa}, points_index=points_index,
+                        points_physical=points_physical, scalars={'slice_index': correct_slice})
+
+
+def calculate_acetabular_anteversion(hip_image: Segmentation, femur_label: int = 1, acetabulum_label: int = 3, isotropic: bool = False, ct: bool = False, plot: bool | plt.Axes = False, acetabulum_radius_factor: float = 0.) -> Tuple[float, float]:
+    """
+    Calculate the acetabular anteversion for both sides from a segmentation mask.
+
+    The landmarks and values come from :func:`get_acetabular_anteversion_landmarks`; this function
+    only adds the plot. (The plot's right-side perpendicular is drawn from p1 shifted to the parent
+    frame onto a projection computed from the unshifted p1; a known drawing quirk, left as it was.)
+    :param hip_image: A segmentation mask of the hip.
+    :param femur_label: The label of the femur in the segmentation mask.
+    :param acetabulum_label: The label of the acetabulum in the segmentation mask.
+    :param isotropic: Whether the image has isotropic voxels.
+    :param ct: Whether the image is a CT scan.
+    :param plot: Whether to plot the results.
+    :param acetabulum_radius_factor: If > 0, the acetabulum mask is first restricted to the
+    voxels within this multiple of the femoral head radius around the femoral head centre.
+    Use it when ``acetabulum_label`` covers the whole hip bone (as in whole-leg CT label maps)
+    rather than the acetabulum alone.
+    :return: The acetabular anteversion for both sides.
+    """
+    landmarks = get_acetabular_anteversion_landmarks(hip_image, femur_label=femur_label,
+                                                     acetabulum_label=acetabulum_label, isotropic=isotropic,
+                                                     ct=ct, acetabulum_radius_factor=acetabulum_radius_factor)
+    left_aa, right_aa = landmarks.values['left'], landmarks.values['right']
+
     if plot is not False:
+        q = landmarks.points_index
+        correct_slice = landmarks.scalars['slice_index']
+        width = hip_image.array.shape[0] // 2  # the left half's width: right-half index -> parent index
+        left_fhc = q['left_head_center']
+        right_fhc_adj = q['right_head_center'] + np.array([width, 0., 0.])
+        p1_left, p2_left = q['left_rim_posterior'][:2], q['left_rim_anterior'][:2]
+        p1_right, p2_right = q['right_rim_posterior'][:2], q['right_rim_anterior'][:2]
+        _, projection_left = get_vector_through_point_perpendicular_to_line(
+            left_fhc[:2], right_fhc_adj[:2] - left_fhc[:2], p1_left)
+        _, projection_right = get_vector_through_point_perpendicular_to_line(
+            right_fhc_adj[:2], left_fhc[:2] - right_fhc_adj[:2], p1_right)
+
         plot.imshow(hip_image.array[:, :, correct_slice].T, cmap='gray')
         plot.plot([p1_left[0], p2_left[0]], [p1_left[1], p2_left[1]], 'r-', label='Right Acetabulum Rim')
-        plot.plot([p1_right[0] + left_femur.shape[0], p2_right[0] + left_femur.shape[0]], [p1_right[1], p2_right[1]],
+        plot.plot([p1_right[0] + width, p2_right[0] + width], [p1_right[1], p2_right[1]],
                 'b-', label='Left Acetabulum Rim')
         plot.plot([left_fhc[0], right_fhc_adj[0]], [left_fhc[1], right_fhc_adj[1]], 'g-', label='Femoral Head Centers')
 
         plot.plot([p1_left[0], projection_left[0]], [p1_left[1], projection_left[1]], 'c--',
                 label='Right Perpendicular Projection')
-        plot.plot([p1_right[0] + left_femur.shape[0], projection_right[0] + left_femur.shape[0]],
+        plot.plot([p1_right[0] + width, projection_right[0] + width],
                 [p1_right[1], projection_right[1]], 'm--', label='Left Perpendicular Projection')
         plot.set_title(f'Right AA: {left_aa:.2f}°, Left AA: {right_aa:.2f}°')
         plot.set_aspect('equal')
@@ -879,19 +1309,24 @@ def _acetabulum_from_hip_bone(hip_mask: np.ndarray, fhc: np.ndarray, radius: flo
 
 
 def _lateral_acetabular_edge_point(acetabulum_mask: np.ndarray, fhc: np.ndarray, radius: float,
-                                   side: str, *, project: bool, upper_margin_factor: float) -> np.ndarray:
-    """Find the most lateral acetabular edge point above the femoral head, one image side.
+                                   side: str, *, project: bool,
+                                   upper_margin_factor: float) -> Tuple[np.ndarray, int]:
+    """Find the lateral acetabular edge point of the CE angle, one image side.
 
-    Slices restrict the acetabulum mask to the band starting ``upper_margin_factor *
-    radius`` above the femoral head centre, then take the most lateral sagittal column
-    and, within it, the most inferior (largest transversal) voxel.
+    The search band is every slice from ``upper_limit = int(fhc[2] - upper_margin_factor * radius)``
+    downward (LPI: increasing slice index is inferior) to the end of the volume: the slices
+    superior to ``upper_limit`` are cleared, and the band is **not** bounded below the femoral head
+    centre, so the returned point can lie below it. Within the band the most lateral sagittal
+    column (smallest x for the left image side, largest for the right) is taken and, within that
+    column, its most inferior (largest transversal index) voxel.
     :param acetabulum_mask: A binary 3D mask of the acetabulum (single image side).
     :param fhc: The femoral head centre (index coordinates) for this side.
-    :param radius: The femoral head radius (index units) for this side.
+    :param radius: The femoral head radius for this side, in slices (the unit of the band's cut).
     :param side: Image side, 'left' or 'right'.
     :param project: If True, zero the anterior-posterior coordinate of the result.
     :param upper_margin_factor: Multiple of ``radius`` above the FHC where the search band starts.
-    :return: The lateral acetabular edge point as a 3D index coordinate.
+    :return: ``(edge, upper_limit)``: the lateral acetabular edge point as a 3D index coordinate,
+        and the band's upper slice index (the first slice kept).
     """
     G.validate_side(side)
     tmp = acetabulum_mask.copy()
@@ -907,7 +1342,7 @@ def _lateral_acetabular_edge_point(acetabulum_mask: np.ndarray, fhc: np.ndarray,
     edge = np.array([lateral_s, candidate_coronal[idx], candidate_transversal[idx]])
     if project:
         edge[1] = 0
-    return edge
+    return edge, upper_limit
 
 
 def _center_edge_angle_or_nan(d_perp: np.ndarray, edge_vector: np.ndarray, side: str) -> float:
@@ -935,24 +1370,59 @@ def _center_edge_angle_or_nan(d_perp: np.ndarray, edge_vector: np.ndarray, side:
     return calculate_angle_between_vectors(d_perp, edge_vector)
 
 
-def calculate_center_edge_angle(hip_image: Segmentation, femur_label: int = 1, acetabulum_label: int = 3, isotropic: bool = False, ct: bool = False, project: bool = False, plot: bool | plt.Axes = False, image_path: str = None, acetabulum_radius_factor: float = 0.) -> Tuple[float, float]:
+def get_center_edge_landmarks(hip_image: Segmentation, femur_label: int = 1, acetabulum_label: int = 3,
+                              isotropic: bool = False, ct: bool = False, project: bool = False,
+                              acetabulum_radius_factor: float = 0.) -> HipLandmarks:
     """
-    Calculate the center edge angle for both sides from a segmentation mask.
-    :param hip_image: A segmentation mask of the hip.
+    The landmarks of the center-edge angle (``calculate_center_edge_angle``) and its values.
+
+    Holds the landmark search and the angle composition of :func:`calculate_center_edge_angle`, which
+    reads its result from here, so ``(values['left'], values['right'])`` is exactly what it returns.
+    Per image half: the femoral head centre, the reference direction ``d_perp`` (the superior
+    direction with its component along the inter-head line removed) and the lateral acetabular edge
+    (:func:`_lateral_acetabular_edge_point`); the CE angle is the angle between ``d_perp`` and
+    ``edge - head centre`` (both in millimetres on the hip-bone path, in index units otherwise).
+
+    Every point is in its **own half's** index frame (keys prefixed by the image side; a right-side
+    point is not shifted by the left half's width) and ``points_physical`` converts each with that
+    half's ``Image`` from ``split_image_left_right``.
+
+    **Projection and display.** With ``project=True`` the value is computed with the
+    anterior-posterior (index y) coordinate of the head centres and of the edge set to 0, i.e. in the
+    coronal plane. ``points_index`` keeps exactly what the value used for the edge, the reference tip
+    and the band top (so their y is 0), except ``head_center``, which is the **unprojected** head
+    centre. The edge has no real y: its anterior-posterior position is discarded by the projection.
+    For display only, ``points_physical`` replaces the y of ``lateral_edge``, ``reference_tip`` and
+    ``band_top`` by that side's head-centre index y before converting, which puts them in the coronal
+    plane through that head centre; the angle between the physical vectors from the head centre then
+    equals the value (on isotropic voxels). Without ``project`` every point is converted as it is.
+
+    The ``ct=True`` and ``acetabulum_radius_factor > 0`` paths (whole-leg CT, whole hip bone) run the
+    same code as before this getter existed; only the recording of the landmarks was added.
+    :param hip_image: A segmentation mask of the whole (two-sided) hip, in LPI.
     :param femur_label: The label of the femur in the segmentation mask.
-    :param acetabulum_label: The label of the acetabulum in the segmentation mask.
-    :param isotropic: Whether the image has isotropic voxels.
-    :param ct: Whether the image is a CT scan.
-    :param project: Whether to project all landmarks onto a 2D plane before calculating the angle.
-    :param plot: Whether to plot the results.
-    :param image_path: File path to the original image for plotting.
-    :param acetabulum_radius_factor: If > 0, the acetabulum mask is first restricted to the
-    voxels within this multiple of the femoral head radius around the femoral head centre.
-    Use it when ``acetabulum_label`` covers the whole hip bone (as in whole-leg CT label maps)
-    rather than the acetabulum alone, otherwise the iliac wing is picked as the lateral edge.
-    :return: The center edge angle for both sides. A side whose lateral edge is not above the
-        femoral head centre (an angle that would read 90 degrees or more) is ``np.nan`` since
-        2026-11-16; see :func:`_center_edge_angle_or_nan`.
+    :param acetabulum_label: The label of the acetabulum (or, with ``acetabulum_radius_factor``, of
+        the whole hip bone) in the segmentation mask.
+    :param isotropic: Whether the image has isotropic voxels (NaKo: ``True``).
+    :param ct: Whether the image is a CT scan (head centre from ``get_femoral_head_center_ct``).
+    :param project: Whether to project the landmarks onto the coronal plane before measuring (NaKo
+        production: ``True``).
+    :param acetabulum_radius_factor: If > 0, the acetabulum mask is first narrowed to the articular
+        surface facing the femoral head (see :func:`calculate_center_edge_angle`), and the angle is
+        measured in millimetres.
+    :return: A ``HipLandmarks`` with ``values['left']`` / ``values['right']`` = the CE angle in
+        degrees of the two **image** halves; points (half index frame, float ``(3,)``)
+        ``{left,right}_head_center`` (unprojected femoral head centre), ``{left,right}_lateral_edge``
+        (the lateral acetabular edge, y = 0 when ``project``), ``{left,right}_reference_tip`` (the
+        head centre the value used plus ``d_perp`` in index units, a point 100 mm or 100 index units
+        along the reference direction), ``{left,right}_band_top`` (``(edge x, head-centre y, upper
+        slice of the edge search band)``); scalars ``{left,right}_head_radius``, the radius the
+        band was cut with, in the band's units (slices on the hip-bone path; on the MRI path the
+        head-fit radius in voxels; on the CT path without the hip-bone narrowing the index-space
+        re-expression of the millimetre radius).
+        A side whose lateral edge is not above the femoral head centre (an angle that would read 90
+        degrees or more) has value ``np.nan`` since 2026-11-16 (:func:`_center_edge_angle_or_nan`);
+        its points are still recorded.
     """
     # image-side halves; the right half's geometry is translated so its physical points are correct
     left_image, right_image = split_image_left_right(hip_image)
@@ -982,8 +1452,6 @@ def calculate_center_edge_angle(hip_image: Segmentation, femur_label: int = 1, a
         in_plane = _voxel_spacing(hip_image)[0]
         r_l_mm, r_r_mm = r_l * in_plane, r_r * in_plane
 
-    coronal_slice = int((right_fhc[1] + left_fhc[1]) // 2)
-
     acetabulum_array = np.where(hip_image.array == acetabulum_label, 1, 0)
     left_acetabulum = acetabulum_array[:acetabulum_array.shape[0] // 2]
     right_acetabulum = acetabulum_array[acetabulum_array.shape[0] // 2:]
@@ -1002,6 +1470,9 @@ def calculate_center_edge_angle(hip_image: Segmentation, femur_label: int = 1, a
         # which yields an arbitrary number -- occasionally large enough to cut away the whole
         # acetabular roof, leaving only voxels below the head and an angle past 90 degrees.
         r_l, r_r = r_l_mm / spacing[2], r_r_mm / spacing[2]
+
+    # the unprojected head centres, for display (copies: the projection below edits in place)
+    left_head, right_head = np.array(left_fhc, dtype=float), np.array(right_fhc, dtype=float)
 
     if project:
         left_fhc[1] = 0
@@ -1024,21 +1495,81 @@ def calculate_center_edge_angle(hip_image: Segmentation, femur_label: int = 1, a
     n = (G_vec * scale) / np.linalg.norm(G_vec * scale)
     d_perp = d - np.dot(d, n) * n  # d_perp is perpendicular to G and goes in proximal direction
     d_perp *= 100  # scale the perpendicular vector to a reasonable length
-    # d_perp lives in the scaled (millimetre) space; the overlays are drawn on voxel indices
+    # d_perp lives in the scaled (millimetre) space; the landmarks are recorded on voxel indices
     d_perp_index = d_perp / scale
-    s_right = right_fhc_adj + d_perp_index  # s is a point from the femoral head center with direction d_perp, just for visualisation
-    lat_right = _lateral_acetabular_edge_point(right_acetabulum, right_fhc, r_r, 'right',
-                                               project=project, upper_margin_factor=C.CEA_UPPER_MARGIN_FACTOR)
+    lat_right, upper_right = _lateral_acetabular_edge_point(right_acetabulum, right_fhc, r_r, 'right',
+                                                            project=project,
+                                                            upper_margin_factor=C.CEA_UPPER_MARGIN_FACTOR)
     s2_right = (lat_right - right_fhc) * scale
     cea_right = _center_edge_angle_or_nan(d_perp, s2_right, 'right')
 
-    s_left = left_fhc + d_perp_index
-    lat_left = _lateral_acetabular_edge_point(left_acetabulum, left_fhc, r_l, 'left',
-                                              project=project, upper_margin_factor=C.CEA_UPPER_MARGIN_FACTOR)
+    lat_left, upper_left = _lateral_acetabular_edge_point(left_acetabulum, left_fhc, r_l, 'left',
+                                                          project=project,
+                                                          upper_margin_factor=C.CEA_UPPER_MARGIN_FACTOR)
     s2_left = (lat_left - left_fhc) * scale
     cea_left = _center_edge_angle_or_nan(d_perp, s2_left, 'left')
 
+    # record the landmarks (copies), each in its own half's frame
+    points_index, scalars = {}, {}
+    for side, head, fhc, lat, upper, radius in (('left', left_head, left_fhc, lat_left, upper_left, r_l),
+                                                ('right', right_head, right_fhc, lat_right, upper_right, r_r)):
+        points_index[f'{side}_head_center'] = head
+        points_index[f'{side}_lateral_edge'] = np.array(lat, dtype=float)
+        points_index[f'{side}_reference_tip'] = np.array(fhc, dtype=float) + d_perp_index
+        points_index[f'{side}_band_top'] = np.array([lat[0], fhc[1], upper], dtype=float)
+        scalars[f'{side}_head_radius'] = float(radius)
+
+    halves = {'left': left_image, 'right': right_image}
+    points_physical = {}
+    for name, point in points_index.items():
+        side = name.split('_', 1)[0]
+        display = np.array(point, dtype=float)
+        if project and not name.endswith('_head_center'):
+            # display only: into the coronal plane through this side's (unprojected) head centre
+            display[1] = points_index[f'{side}_head_center'][1]
+        points_physical[name] = _index_to_physical(halves[side], display)
+    return HipLandmarks(values={'left': cea_left, 'right': cea_right}, points_index=points_index,
+                        points_physical=points_physical, scalars=scalars)
+
+
+def calculate_center_edge_angle(hip_image: Segmentation, femur_label: int = 1, acetabulum_label: int = 3, isotropic: bool = False, ct: bool = False, project: bool = False, plot: bool | plt.Axes = False, image_path: str = None, acetabulum_radius_factor: float = 0.) -> Tuple[float, float]:
+    """
+    Calculate the center edge angle for both sides from a segmentation mask.
+
+    The landmarks and values come from :func:`get_center_edge_landmarks`; this function only adds the
+    plot.
+    :param hip_image: A segmentation mask of the hip.
+    :param femur_label: The label of the femur in the segmentation mask.
+    :param acetabulum_label: The label of the acetabulum in the segmentation mask.
+    :param isotropic: Whether the image has isotropic voxels.
+    :param ct: Whether the image is a CT scan.
+    :param project: Whether to project all landmarks onto a 2D plane before calculating the angle.
+    :param plot: Whether to plot the results.
+    :param image_path: File path to the original image for plotting.
+    :param acetabulum_radius_factor: If > 0, the acetabulum mask is first restricted to the
+    voxels within this multiple of the femoral head radius around the femoral head centre.
+    Use it when ``acetabulum_label`` covers the whole hip bone (as in whole-leg CT label maps)
+    rather than the acetabulum alone, otherwise the iliac wing is picked as the lateral edge.
+    :return: The center edge angle for both sides. A side whose lateral edge is not above the
+        femoral head centre (an angle that would read 90 degrees or more) is ``np.nan`` since
+        2026-11-16; see :func:`_center_edge_angle_or_nan`.
+    """
+    landmarks = get_center_edge_landmarks(hip_image, femur_label=femur_label, acetabulum_label=acetabulum_label,
+                                          isotropic=isotropic, ct=ct, project=project,
+                                          acetabulum_radius_factor=acetabulum_radius_factor)
+    cea_left, cea_right = landmarks.values['left'], landmarks.values['right']
+
     if plot is not False:
+        q = landmarks.points_index
+        width = hip_image.array.shape[0] // 2  # the left half's width: right-half index -> parent index
+        shift = np.array([width, 0., 0.])
+        # the coronal slice through the mean (unprojected) head-centre y, as before the getter existed
+        coronal_slice = int((q['right_head_center'][1] + q['left_head_center'][1]) // 2)
+        # only x and z are drawn, which the projection does not touch
+        left_fhc, right_fhc_adj = q['left_head_center'], q['right_head_center'] + shift
+        s_left, s_right = q['left_reference_tip'], q['right_reference_tip'] + shift
+        lat_left, lat_right = q['left_lateral_edge'], q['right_lateral_edge']
+
         if image_path:
             image = Image('nibabel')
             image.read_image(image_path)
@@ -1054,7 +1585,7 @@ def calculate_center_edge_angle(hip_image: Segmentation, femur_label: int = 1, a
         plot.plot([right_fhc_adj[0], s_right[0]], [right_fhc_adj[2], s_right[2]], 'b--', label='Perpendicular Vector (left)')
 
         plot.plot([left_fhc[0], lat_left[0]], [left_fhc[2], lat_left[2]], 'c-', label='Lateral Edge Point (right)')
-        plot.plot([right_fhc_adj[0], lat_right[0] + left_mask.shape[0]], [right_fhc_adj[2], lat_right[2]], 'y-', label='Lateral Edge Point (left)')
+        plot.plot([right_fhc_adj[0], lat_right[0] + width], [right_fhc_adj[2], lat_right[2]], 'y-', label='Lateral Edge Point (left)')
         plot.set_title(f'Right CEA: {cea_left:.2f}°, Left CEA: {cea_right:.2f}°')
         plot.set_aspect('equal')
         plot.legend()
@@ -1626,6 +2157,31 @@ def calculate_femoral_offset_projected(hip_image: Segmentation, knee_image: Opti
     :param ct: bool: Whether the image is a CT scan.
     :return:
     """
+    if knee_image is None:
+        # the hip-only path (NaKo, CT): landmarks and value come from the landmark getter
+        return get_femoral_offset_projected_landmarks(hip_image, side, femur_label, isotropic, ct).values[side]
+
+    _, c, start, end = _femoral_offset_landmark_search(hip_image, knee_image, side, femur_label, isotropic, ct)
+    return _projected_femoral_offset(c, start, end)
+
+
+def _femoral_offset_landmark_search(hip_image: Segmentation, knee_image: Optional[Image], side: str, femur_label: int,
+                                    isotropic: bool, ct: bool) -> Tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Find the femoral head centre and the shaft-axis endpoints of the projected femoral offset.
+
+    Shared by ``get_femoral_offset_projected_landmarks`` and the knee path of
+    ``calculate_femoral_offset_projected``. The half is searched with its own ``side`` (no mirror),
+    exactly as the offset always has been.
+    :param hip_image: A segmentation mask of the proximal femur (an image half).
+    :param knee_image: A segmentation mask of the knee, or ``None`` (MRI only; ignored with ``ct``).
+    :param side: Side of the image (not patient!), either 'left' or 'right'.
+    :param femur_label: The label of the femur in the segmentation mask.
+    :param isotropic: Whether the image has isotropic voxels (MRI only).
+    :param ct: Whether the image is a whole-leg CT; then all three landmarks are physical mm points.
+    :return: ``(r, head_center, shaft_start, shaft_end)``: the head radius and the three landmarks,
+        unprojected -- index points of ``hip_image`` for MRI, physical mm for CT.
+    """
     if ct:
         r, c = get_femoral_head_center_ct(hip_image, segmentation_label=femur_label, side=side)
         start, end = get_femoral_shaft_axis_ct(hip_image, segmentation_label=femur_label)
@@ -1635,7 +2191,20 @@ def calculate_femoral_offset_projected(hip_image: Segmentation, knee_image: Opti
         start, end = get_femoral_shaft_axis(hip_image.array,
                                             knee_mask=(knee_image.array if knee_image is not None else None),
                                             femur_label=femur_label, isotropic=isotropic)
+    return r, c, start, end
 
+
+def _projected_femoral_offset(c: np.ndarray, start: np.ndarray, end: np.ndarray) -> float:
+    """
+    The distance from the head centre to the shaft axis after projecting all three onto the coronal plane.
+
+    The arithmetic ``calculate_femoral_offset_projected`` has always used; keep it bit-identical.
+    :param c: Femoral head centre.
+    :param start: First shaft-axis endpoint.
+    :param end: Second shaft-axis endpoint (same frame as the other two).
+    :return: The offset, in the units of the input frame (voxels for MRI indices, mm for CT).
+        The projection zeroes the second (y) component of each point.
+    """
     c = np.array([c[0], 0, c[2]])  # zero out coronal component
     start = np.array([start[0], 0, start[2]])
     end = np.array([end[0], 0, end[2]])
@@ -1645,3 +2214,44 @@ def calculate_femoral_offset_projected(hip_image: Segmentation, knee_image: Opti
     femoral_offset = np.linalg.norm(c - projection_vector)
 
     return femoral_offset
+
+
+def get_femoral_offset_projected_landmarks(hip_image: Segmentation, side: str = 'left', femur_label: int = 1,
+                                           isotropic: bool = False, ct: bool = False) -> HipLandmarks:
+    """
+    The landmarks of the hip-only projected femoral offset (``calculate_femoral_offset_projected`` with
+    ``knee_image=None``) and its value.
+
+    ``calculate_femoral_offset_projected`` reads its hip-only value from here, so ``values[side]`` is
+    bit-identical to ``calculate_femoral_offset_projected(hip_image, None, side, ...)``. The half is
+    measured directly with its own ``side`` (no mirror), so every index point is an index of
+    ``hip_image`` and is converted to world mm with ``hip_image`` itself. The points are the
+    **unprojected** landmarks; the value is the distance after zeroing their second (index y)
+    component. On the MRI path the value is in voxels (mm only for 1 mm voxels, as on NaKo).
+
+    With ``ct=True`` the CT landmark functions return physical mm points and the value is computed in
+    mm with the *world* y zeroed; ``points_physical`` then holds those points as returned and
+    ``points_index`` their indices in ``hip_image`` (``transform_physical_point_to_index``), so the
+    value's frame is the physical one there.
+    :param hip_image: A segmentation mask of the proximal femur (one image half, LPI).
+    :param side: Side of the image (not patient!), either 'left' or 'right'.
+    :param femur_label: The label of the femur in the segmentation mask.
+    :param isotropic: Whether the image has isotropic voxels (MRI only).
+    :param ct: Whether the image is a whole-leg CT.
+    :return: A ``HipLandmarks`` with ``values[side]`` = the projected offset; points ``head_center``,
+        ``shaft_low`` and ``shaft_high`` (the shaft-axis endpoints as the shaft function returns them,
+        first then second); scalars ``head_radius`` (as the head-centre function returns it).
+    """
+    r, c, start, end = _femoral_offset_landmark_search(hip_image, None, side, femur_label, isotropic, ct)
+    offset = _projected_femoral_offset(c, start, end)
+
+    native = {'head_center': np.array(c, dtype=float), 'shaft_low': np.array(start, dtype=float),
+              'shaft_high': np.array(end, dtype=float)}
+    if ct:
+        points_physical = native
+        points_index = {name: _physical_to_index(hip_image, point) for name, point in native.items()}
+    else:
+        points_index = native
+        points_physical = {name: _index_to_physical(hip_image, point) for name, point in native.items()}
+    return HipLandmarks(values={side: offset}, points_index=points_index, points_physical=points_physical,
+                        scalars={'head_radius': float(r)})

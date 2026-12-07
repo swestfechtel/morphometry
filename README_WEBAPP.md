@@ -72,14 +72,17 @@ one stacked "whole-leg" series or as three separate series), the app:
 ```
 
 Four cooperating processes share **Redis**, the **SQLite database** and the
-**storage directory**:
+**storage directory**. In production all four run as containers of one release
+(`deploy/compose.yml`: `redis`, `api`, `worker`, `frontend`; the api and worker
+share the `morphometry_api` image, and the worker starts the two model images
+through the host's docker socket); in development they run from the checkout:
 
 | Process | Role | Needs |
 |---|---|---|
 | **Redis** | RQ broker + job queue | — |
 | **FastAPI app** (`uvicorn api.main:app`) | HTTP API: ingest, metadata, results, volume streaming. Never runs models and never blocks on docker. | Python venv |
 | **RQ worker** (`python -m api.tasks.worker`) | Runs the jobs: loads volumes, runs the two docker images, stores results. | Python venv, docker socket, NVIDIA GPU + container runtime |
-| **Next.js UI** (`npm run dev:webpack` / `npm start`) | The only client of the API. | Node.js |
+| **Next.js UI** (dev: `npm run dev:webpack`; production: the `frontend` image) | The only client of the API. | Node.js (dev only) |
 
 Design principles:
 
@@ -173,6 +176,10 @@ Scripts can drive the same workflow over REST with an `X-API-Key`
 
 ## Installation & first run
 
+**To run a released version** (no Python or Node install, nothing built) skip to
+[Production deployment (compose)](#production-deployment-compose). Steps 1–5
+below set up the **development** stack, which runs your checkout.
+
 ### Prerequisites
 
 | Component | Version / note |
@@ -194,20 +201,35 @@ pip install -r requirements.txt
 cd frontend && npm install && cd ..
 ```
 
-### 2. Build (or pull) the two model images
+### 2. Model images (nothing to do, usually)
+
+For development only. Released images are built and pushed solely by
+`scripts/release.py` ([`docs/releasing.md`](docs/releasing.md)); without
+`MORPH_API_NNUNET_IMAGE` / `MORPH_API_TORSION_IMAGE` the worker runs the
+digest-pinned images of the current release from `release/images.json`
+(falling back to `:latest` with a warning if there is no entry). A locally
+built image is run and recorded as `released: false`.
+
+Usually you build nothing: the worker pulls the released images on first use.
+To try a local change to a model image, build it under a `:dev` tag (never
+`:latest` or a version; those belong to releases) and point the worker at it:
 
 ```bash
 # GPU segmentation image; checkpoints must exist under
 # api/docker/nnunet_torsion/checkpoints/{hip,knee,ankle}/ before building
-cd api/docker/nnunet_torsion && docker build -t swestfechtel/nnunet_torsion:latest . && cd -
+cd api/docker/nnunet_torsion && docker build -t swestfechtel/nnunet_torsion:dev . && cd -
 
 # CPU torsion image; the build context is the morphometry/ package directory
-cd morphometry && docker build -t swestfechtel/torsion:latest . && cd -
+cd morphometry && docker build -t swestfechtel/torsion:dev . && cd -
+
+# in api/.env (remove again afterwards, or the worker keeps running the dev image)
+MORPH_API_TORSION_IMAGE=swestfechtel/torsion:dev
 ```
 
-The tags are configurable (`MORPH_API_NNUNET_IMAGE`, `MORPH_API_TORSION_IMAGE`).
-Rebuild the torsion image whenever the measurement code in `morphometry/`
-changes — the worker runs whatever is in the image, not the checkout.
+The refs are configurable (`MORPH_API_NNUNET_IMAGE`, `MORPH_API_TORSION_IMAGE`).
+Rebuild a locally built torsion image whenever the measurement code in
+`morphometry/` changes — the worker runs whatever is in the image, not the
+checkout. For a release, bump `VERSION` and the changelog instead.
 
 ### 3. Configure
 
@@ -220,7 +242,7 @@ cp frontend/.env.example frontend/.env.local    # optional, usually left empty
 environment variables win over both). See
 [Configuration reference](#configuration-reference).
 
-### 4. Start the stack (four terminals, repo root, venv active)
+### 4. Start the development stack (four terminals, repo root, venv active)
 
 ```bash
 # 1. Redis
@@ -258,13 +280,45 @@ python -m api.users delete alice
 
 The CLI uses the same `MORPH_API_*` settings, hence the same database, as the API.
 
+### Production deployment (compose)
+
+`deploy/compose.yml` runs redis, the `api`, the `worker` and the `frontend`
+from the released images of one version:
+
+```bash
+git pull                                # release/images.json must list MORPH_VERSION
+cp deploy/.env.example deploy/.env      # MORPH_VERSION, MORPH_DATA_DIR, DOCKER_GID, CORS
+mkdir -p /srv/morphometry               # = MORPH_DATA_DIR
+docker pull swestfechtel/nnunet_torsion:1.0.0   # optional pre-pull (25.6 GB), see notes
+docker compose -f deploy/compose.yml --env-file deploy/.env up -d
+curl localhost:8000/version             # "version": "1.0.0", "images_from": "1.0.0"
+docker compose -f deploy/compose.yml --env-file deploy/.env exec api python -m api.users create alice
+```
+
+The UI is on `http://<host>:3000`. Follow the worker with
+`docker compose -f deploy/compose.yml --env-file deploy/.env logs -f worker`;
+stop the stack with `… down` (data and the redis volume persist).
+
+`MORPH_DATA_DIR` is bind-mounted at the **same absolute path** in the
+containers, and the worker's job scratch dirs live under it
+(`MORPH_API_JOB_TMP_DIR`), because the worker starts the model containers
+through the host's docker socket and the host daemon resolves their `-v` paths.
+Upgrade or roll back by changing `MORPH_VERSION` and re-running `up -d`. Do not
+change `MORPH_API_PORT` without building the frontend image with a matching
+`NEXT_PUBLIC_MODEL_API_PORT` (the browser derives the API URL as
+`<same host>:8000`). Details: [`deploy/README.md`](deploy/README.md),
+[`docs/releasing.md`](docs/releasing.md).
+
 ### Production notes
 
 - Set `MORPH_API_AUTH_REQUIRED=true`, an explicit `MORPH_API_SECRET_KEY`
   (shared by all API replicas) and explicit `MORPH_API_CORS_ALLOW_ORIGINS`
   (not `*`).
-- Serve the UI with `npm run build && npm start`. `NEXT_PUBLIC_*` variables are
-  inlined at build time — rebuild after changing them.
+- Run production from the released images (`deploy/compose.yml`, above), not
+  from a checkout with `uvicorn` / `npm start`: only then does every result carry
+  a released version.
+- Pre-pull the nnUNet image (`docker pull swestfechtel/nnunet_torsion:<version>`,
+  25.6 GB) before the first job, or that job spends its timeout downloading it.
 - Keep exactly one worker per GPU.
 - Back up `storage_dir` (it holds both `api.db` and the volumes).
 
@@ -285,8 +339,11 @@ The CLI uses the same `MORPH_API_*` settings, hence the same database, as the AP
 | `MORPH_API_GPU_QUEUE_NAME` | `gpu` | RQ queue name |
 | `MORPH_API_JOB_TIMEOUT` | `3600` | Seconds, per RQ job and per `docker run` |
 | `MORPH_API_ORTHANC_DEBOUNCE_SECONDS` | `10` | Quiet period before an Orthanc series is finalised |
-| `MORPH_API_NNUNET_IMAGE` | `swestfechtel/nnunet_torsion:latest` | Segmentation image |
-| `MORPH_API_TORSION_IMAGE` | `swestfechtel/torsion:latest` | Torsion image |
+| `MORPH_API_NNUNET_IMAGE` | digest from `release/images.json` | Segmentation image. Unset = the manifest entry of the running `VERSION` (or the newest released one); `:latest` with a warning if there is none. Env wins. |
+| `MORPH_API_TORSION_IMAGE` | digest from `release/images.json` | Torsion image, same resolution |
+| `MORPH_API_JOB_TMP_DIR` | system temp | Parent of per-job scratch dirs; created on use. Must be a path the host docker daemon sees identically (compose sets `<MORPH_DATA_DIR>/_jobs`) |
+| `MORPH_API_SELF_IMAGE` | unset | Ref of the api image itself, recorded as `api_image` in provenance (compose sets it to the **tag** `<repo>:<MORPH_VERSION>`, not a digest; release tags are immutable by rule, so the tag identifies the image; unset on the venv) |
+| `MORPH_API_RELEASE_MANIFEST` | `release/images.json` of the source tree | Release manifest read for `/version`, `/releases`, the version search and the model-image defaults. The api image ships no `release/`, so compose bind-mounts the deploy checkout's file and sets this; a missing file is an empty manifest, a corrupt one is logged and treated as empty |
 | `MORPH_API_DOCKER_SHM_SIZE` | `32G` | `--shm-size` for both containers |
 | `MORPH_API_ENCODE_POOL_SIZE` | OS default | Worker pool for legacy PNG slice rendering |
 | `MORPH_API_API_KEYS` | empty | Comma-separated machine keys (`X-API-Key`) |
@@ -308,6 +365,7 @@ Orthanc plugin (environment of the Orthanc process): `MORPH_API_UPLOAD_URL`,
 | `NEXT_PUBLIC_MODEL_API` | unset | Explicit API base URL. Set **only** when the API is on a different host than the UI. |
 | `NEXT_PUBLIC_MODEL_API_PORT` | `8000` | Port used when the API URL is derived from the page's hostname |
 | `NEXT_PUBLIC_API_KEY` | unset | Optional machine key sent alongside the user token (normally unset) |
+| `MODEL_API_INTERNAL` | unset | **Runtime** (not inlined) API base URL for server-side rendering, e.g. `http://api:8000` in compose. Never affects the browser |
 
 API URL resolution (`frontend/app/server_config.ts`): explicit
 `NEXT_PUBLIC_MODEL_API` → in the browser, *same hostname as the page* on the API
@@ -342,9 +400,11 @@ the Cornerstone NIfTI loader cannot always set headers.
 | Method & path | Auth | Purpose | Response |
 |---|---|---|---|
 | `GET /health` | open | Liveness | `{"status":"ok"}` |
+| `GET /version` | open | Running version and the model images the worker will use | `{version, images_from, git_commit, dirty, images:{nnunet, torsion}}`; `version` is `X.Y.Z-dev` when `VERSION` is ahead of the manifest |
+| `GET /releases` | open | Released versions, newest first (feeds the UI's version filter) | `{"releases": [{version, date, images:{nnunet, torsion, api, frontend}}]}` |
 | `POST /auth/login` | open | Body `{username, password}` | `{access_token, username, expires_in, …}` |
 | `GET /auth/me` | user token | Current user | `{username, is_active}` |
-| `GET /examinations/` | ✓ | List all examinations | `{"examinations": [Summary…]}` |
+| `GET /examinations/` | ✓ | List examinations; optional `?version=<X>&stage=any\|torsion\|segmentation`. `version` is a release (matched by the image digest recorded per stage), `unreleased` (local/unknown image) or `none` (no provenance); unknown version → 404 | `{"examinations": [Summary…]}` |
 | `GET /examinations/{id}` | ✓ | Detail (discriminated by `type`) | `TorsionDetail` or `PendingDetail` |
 | `PATCH /examinations/{id}` | ✓ | Body `{landmarks?, status?}` | `{"status":"updated"}` |
 | `DELETE /examinations/{id}` | ✓ | Delete row + files | 205, empty body |
@@ -375,7 +435,9 @@ Cornerstone loader decides whether to gunzip from the URL suffix alone.
 // ExaminationSummary (list entries; also the base of both detail types)
 { "accession_number": "0003420100", "patient_name": "Anonymised",
   "study_date": "…", "study_time": "…", "study_description": "…",
-  "status": "processed", "active_job_id": null }
+  "status": "processed", "active_job_id": null,
+  // release versions whose image equals the one each stage ran ([] if unreleased / none)
+  "image_versions": { "segmentation": ["1.0.0"], "torsion": ["1.0.0", "1.1.0"] } }
 
 // PendingDetail
 { …summary, "type": "pending",
@@ -389,9 +451,19 @@ Cornerstone loader decides whether to gunzip from the URL suffix alone.
                "femoral_torsion_left_murphy": 0, "femoral_torsion_right_murphy": 0,
                "tibial_torsion_left": 0, "tibial_torsion_right": 0 },
   "landmarks": { … see Results & landmark format … },
-  "image": [], "segmentation": [] }   // legacy base64 PNG slices
+  "image": [], "segmentation": [],    // legacy base64 PNG slices
+  // per stage, written by that stage's task only (null before versioning / never run)
+  "provenance": { "torsion": { "api_version": "1.0.0", "image": "swestfechtel/torsion@sha256:…",
+                               "digest": "sha256:…", "released": true, "api_image": null,
+                               "git_commit": "…", "dirty": false, "ran_at": "…" } } }
 ```
 
+`api_image` is the compose tag of the api image (`swestfechtel/morphometry_api:<version>`, from
+`MORPH_API_SELF_IMAGE`), not a digest: `:<version>` tags are never overwritten (the release script
+refuses), so the tag is as specific as a digest. It is `null` on a venv run.
+Re-running a stage overwrites only its own provenance entry; a torsion entry
+older than its segmentation entry is visible, not marked stale. See
+[`docs/releasing.md`](docs/releasing.md) for finding results by version.
 Enumerations (`api/schemas/enums.py`):
 
 - examination `status`: `pending_selection`, `unprocessed`, `running`,
@@ -630,7 +702,8 @@ npm run lint
 
 ## Operations
 
-- **Logs**: `MORPH_API_LOG_DIR` (default `api/logs/`), rotating, shared by API
+- **Logs**: `MORPH_API_LOG_DIR` (default `api/logs/`; under compose
+  `$MORPH_DATA_DIR/logs/`, plus `docker compose … logs`), rotating, shared by API
   and worker. Container output is logged in full when a container exits
   non-zero, and per-measurement torsion errors are logged at ERROR.
 - **Restart safety**: job status lives in the DB. A job that was `running` when
@@ -650,8 +723,10 @@ npm run lint
   z-spacing and must be re-ingested from the original DICOM.
 - **Legacy data**: `python scripts/migrate_pickles.py` imports old
   `api/data/*.pkl` exams.
-- **Model updates**: rebuild and re-tag the docker image. The worker picks up
-  the new image on its next job, but existing results are not recomputed.
+- **Model updates**: ship a new release (`docs/releasing.md`), or for a local
+  image rebuild it. The worker picks up the new image on its next job, but
+  existing results are not recomputed; their `provenance` keeps naming the image
+  that produced them.
 
 ---
 
