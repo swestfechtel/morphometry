@@ -7,6 +7,11 @@
 # contend for a file and a failed or pre-empted task can simply be requeued --
 # re-running resumes from the rows it already flushed.
 #
+# Input: the cohort's segmentations with the reviewed seam decisions applied (the 2026-11-30 input
+# defect): the 49 "shift" cases are read from segmentations_restitched/ (rebuilt and re-segmented
+# 2026-12-07) and the 16 "exclude" cases are dropped, so 1458 of the 1474 usable/review cases run.
+# The script refuses to start if a shift case has no rebuilt segmentation.
+#
 # Sizing: a worker holds the float64 volume and several working copies and peaks at
 # about 5 GB (measured 5.0 GB on case-112367 at 8b6b4be; it was ~4 GB before the #9
 # whole-volume component labelling), so memory -- not cores -- caps the workers per node.
@@ -58,4 +63,6 @@ export NUMEXPR_NUM_THREADS=1
     --input "${DATA}/segmentations" \
     --output "${OUT}" \
     --cohort-status "${DATA}/cohort_status.csv" \
-    --verdict usable review
+    --verdict usable review \
+    --seam-overrides "${DATA}/seam_overrides.csv" \
+    --replacements "${DATA}/segmentations_restitched"

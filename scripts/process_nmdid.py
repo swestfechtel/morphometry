@@ -24,6 +24,10 @@ Examples
     # one task of a 16-way job array
     python scripts/process_nmdid.py -i .../segmentations -o results/ --shard 3/16
 
+    # the NMDID cohort with the reviewed seam decisions applied (rebuilt cases, exclusions)
+    python scripts/process_nmdid.py -i .../segmentations -o results/ \\
+        --seam-overrides .../seam_overrides.csv --replacements .../segmentations_restitched
+
     # stitch the array's shards into one table
     python scripts/process_nmdid.py -o results/ --merge
 """
@@ -699,10 +703,95 @@ def discover_cases(inputs: list, cohort_status: Path = None, verdicts: set = Non
         with open(cohort_status, newline='') as fh:
             keep = {r['case'] for r in csv.DictReader(fh) if r['verdict'] in verdicts}
         before = len(paths)
-        paths = [p for p in paths if p.name.split('.')[0].replace('_seg', '') in keep]
+        paths = [p for p in paths if _case_id(p) in keep]
         log.info('cohort filter %s kept %d of %d cases', sorted(verdicts), len(paths), before)
 
     return sorted(set(paths))
+
+
+def _case_id(path: Path) -> str:
+    """Return the case id of a segmentation file (``case-123456_seg.nii.gz`` -> ``case-123456``).
+
+    :param path: Path to a segmentation file.
+    :return: The file name up to its first dot, without the ``_seg`` suffix.
+    """
+    return path.name.split('.')[0].replace('_seg', '')
+
+
+SEAM_ACTIONS = {'shift', 'exclude', 'header'}
+
+
+def apply_seam_overrides(paths: list, overrides_csv: Path, replacement_dir: Path = None) -> list:
+    """Apply the reviewed seam decisions to the case list (the NMDID input defect, 2026-11-30).
+
+    In ~4% of NMDID cases the build stitched the leg series hundreds of mm too high. Every such case
+    was reviewed visually and its decision recorded in ``seam_overrides.csv`` (columns ``case`` and
+    ``action``, one row per reviewed case):
+
+    * ``shift``   -- the case was rebuilt with the reviewed shift and re-segmented; its segmentation
+      in ``replacement_dir`` (``segmentations_restitched/``) **replaces** the cohort's stale one.
+    * ``exclude`` -- the legs cannot be placed; the case is **dropped**.
+    * ``header``  -- the header placement was right; the case is kept unchanged.
+
+    The function refuses, rather than guesses, in every case where the two inputs disagree: a
+    ``shift`` case among ``paths`` without a replacement file (that would measure the stale volume
+    with a second pair of legs on the torso), a replacement file whose case is not a ``shift`` case
+    (a volume without a reviewed decision), and an unknown action. Cases not listed in the CSV
+    are kept unchanged. A ``shift`` case that ``paths`` does not hold (e.g. filtered out by
+    verdict) is not added back.
+
+    The rows written for replaced cases carry no marker of their own; join the merged table with
+    ``seam_overrides.csv`` on ``case`` to tell rebuilt rows from header-placed ones.
+
+    :param paths: Case segmentation paths, as returned by ``discover_cases``.
+    :param overrides_csv: Path to ``seam_overrides.csv``.
+    :param replacement_dir: Directory holding ``<case>_seg.nii.gz`` for the ``shift`` cases, or None
+        (allowed only if no ``shift`` case is among ``paths``).
+    :return: The sorted list of paths after dropping ``exclude`` and replacing ``shift`` cases.
+    :raises ValueError: On an unknown action, a missing ``case``/``action`` column, a ``shift`` case
+        without a replacement file, or a replacement file of a case that is not a ``shift`` case.
+    """
+    with open(overrides_csv, newline='') as fh:
+        reader = csv.DictReader(fh)
+        missing = {'case', 'action'} - set(reader.fieldnames or [])
+        if missing:
+            raise ValueError(f'{overrides_csv}: missing column(s) {sorted(missing)}')
+        actions = {r['case']: r['action'] for r in reader}
+    unknown = sorted({a for a in actions.values() if a not in SEAM_ACTIONS})
+    if unknown:
+        raise ValueError(f'{overrides_csv}: unknown action(s) {unknown}; expected one of {sorted(SEAM_ACTIONS)}')
+
+    replacements = {}
+    if replacement_dir is not None:
+        replacements = {_case_id(p): p for p in Path(replacement_dir).glob('*.nii*')
+                        if p.name.endswith(('.nii', '.nii.gz'))}
+        undecided = sorted(c for c in replacements if actions.get(c) != 'shift')
+        if undecided:
+            raise ValueError(f'{replacement_dir}: replacement segmentation(s) for case(s) that are not '
+                             f'a reviewed shift in {overrides_csv}: {undecided}')
+
+    kept, excluded, replaced = [], 0, 0
+    stale = []
+    for path in paths:
+        case = _case_id(path)
+        action = actions.get(case)
+        if action == 'exclude':
+            excluded += 1
+        elif action == 'shift':
+            if case not in replacements:
+                stale.append(case)
+            else:
+                kept.append(replacements[case])
+                replaced += 1
+        else:
+            kept.append(path)
+    if stale:
+        raise ValueError(f'{len(stale)} shift case(s) have no rebuilt segmentation'
+                         f'{" (no replacement directory given)" if replacement_dir is None else f" in {replacement_dir}"}'
+                         f': {sorted(stale)}')
+    log.info('seam overrides: %d cases replaced by rebuilt segmentations, %d excluded, %d unchanged',
+             replaced, excluded, len(kept) - replaced)
+    return sorted(kept)
 
 
 def _check_header(csv_path: Path):
@@ -861,6 +950,12 @@ def main(argv=None):
                         help="NMDID cohort_status.csv to filter cases by verdict")
     parser.add_argument('--verdict', nargs='+', default=['usable', 'review'],
                         help='verdicts to keep from --cohort-status (default: usable review)')
+    parser.add_argument('--seam-overrides', type=Path, default=None,
+                        help='NMDID seam_overrides.csv: drop the "exclude" cases, replace the "shift" cases '
+                             'with their rebuilt segmentations from --replacements')
+    parser.add_argument('--replacements', type=Path, default=None,
+                        help='directory of rebuilt segmentations (segmentations_restitched/) for the '
+                             '"shift" cases; requires --seam-overrides')
     parser.add_argument('--limit', type=int, default=None, help='process at most this many cases (for a test run)')
     parser.add_argument('--overwrite', action='store_true', help='recompute cases already present in the shard CSV')
     parser.add_argument('--merge', action='store_true', help='concatenate the shard CSVs and exit')
@@ -882,6 +977,11 @@ def main(argv=None):
         parser.error('-i/--input is required unless --merge is given')
 
     paths = discover_cases(args.input, args.cohort_status, set(args.verdict))
+    if args.replacements is not None and args.seam_overrides is None:
+        parser.error('--replacements requires --seam-overrides')
+    if args.seam_overrides is not None:
+        # Before --limit and sharding, so every shard sees the same corrected case list.
+        paths = apply_seam_overrides(paths, args.seam_overrides, args.replacements)
     if args.limit:
         paths = paths[:args.limit]
     if not paths:
